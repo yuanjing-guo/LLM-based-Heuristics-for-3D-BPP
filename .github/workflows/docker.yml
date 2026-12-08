@@ -1,0 +1,85 @@
+name: Docker simulation
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate services and build the shared CPU image
+        run: |
+          docker compose --profile cli config --quiet
+          docker compose build
+          docker image inspect llm-bpp:local --format 'Image size in bytes {{.Size}}'
+
+      - name: Check the standalone image without a checkout mount or network
+        run: |
+          docker run --rm --network none llm-bpp:local python -c \
+            'import os, demo.web.app; assert os.getuid() != 0; assert not os.path.exists(".git")'
+          docker run --rm --network none llm-bpp:local python evaluate.py \
+            --heuristics first_fit --seeds 17 --max_steps 3
+
+      - name: Run a recorded episode and a paired two-worker benchmark
+        run: |
+          docker compose run --rm -T simulation python run.py \
+            --heuristic destacking_on --soft --seed 17 --max_steps 8
+          docker compose run --rm -T benchmark python evaluate.py \
+            --heuristics destacking_off,destacking_on --soft --seeds 17 42 \
+            --workers 2 --max_steps 8 --report_dir results/docker-ci
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          report, = Path("results/docker-ci").glob("*.jsonl")
+          video, = Path("video").glob("*.mp4")
+          assert report.stat().st_uid == video.stat().st_uid == os.getuid()
+          assert video.stat().st_size > 0
+          rows = [json.loads(line) for line in report.read_text().splitlines()]
+          assert len(rows) == 4 and all(row["scored"] for row in rows)
+          assert [(row["seed"], row["actual_policy"]) for row in rows] == [
+              (seed, policy) for seed in (17, 42) for policy in ("destacking_off", "destacking_on")]
+          assert rows[0]["removals"] == 0 and rows[1]["removals"] > 0
+          print("Recorded video and four scored episodes verified.")
+          PY
+
+      - name: Compare the local HTTP response with the batch record
+        run: |
+          docker compose up --no-build -d --wait --wait-timeout 120 web
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          base = "http://127.0.0.1:8000"
+          def post(path):
+              with urlopen(base + path, data=b"", timeout=90) as response:
+                  return json.load(response)
+
+          assert post("/api/caps/physics/soft")["ok"]
+          assert post("/api/caps/unstack/on")["ok"]
+          row = post("/api/eval?seed=17&max_steps=8&video=true")
+          assert row["ok"] and row["scored"]
+          report, = Path("results/docker-ci").glob("*.jsonl")
+          expected = json.loads(report.read_text().splitlines()[1])
+          for field in ("seed", "actual_policy", "term", "steps", "util", "n_boxes", "removals"):
+              assert row[field] == expected[field], (field, row[field], expected[field])
+          video = Path("video_demo") / row["video"]
+          assert video.stat().st_uid == os.getuid() and video.stat().st_size > 0
+          with urlopen(base + "/video_demo/" + video.name, timeout=10) as response:
+              assert response.read() == video.read_bytes()
+          print("Web and batch agree. Verified persistent MP4 playback data.")
+          PY
+
+      - name: Show web logs on failure
+        if: failure()
+        run: docker compose logs web
+
+      - name: Stop the test service
+        if: always()
+        run: docker compose down --remove-orphans
