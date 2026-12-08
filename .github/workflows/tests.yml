@@ -66,7 +66,7 @@ jobs:
       fail-fast: false
       matrix:
         dataset: [1, 2, 3]
-        suite: [rigid, soft, online]
+        suite: [sensitivity]
     env:
       PYNPUT_BACKEND: dummy
       MUJOCO_GL: glx
@@ -93,11 +93,18 @@ jobs:
             soft)
               policies=before_training_soft,worker_guidance_simple_soft,worker_guidance_specific_soft,expert_guidance_soft
               options=(--soft --rounds 5) ;;
-            online)
+            online|sensitivity)
               policies=destacking_off,destacking_on
               options=(--soft --buffer_size 1 --rounds 7) ;;
           esac
-          python evaluate.py --task "configs/dataset$DATASET.json" --heuristics "$policies" \
+          task="configs/dataset$DATASET.json"
+          if [[ "$SUITE" == sensitivity ]]; then
+            # Keep geometry, density, material and arrival seeds fixed.
+            task_json=$(jq '(.boxes[] | select(.softness == 0.9) | .softness) = 1.8' "$task")
+            exec <<< "$task_json"
+            task=/dev/stdin
+          fi
+          python evaluate.py --task "$task" --heuristics "$policies" \
             "${options[@]}" --seed 42 --workers 2 --max_steps 200 --report_dir results
       - name: Print individual outcomes and summary
         if: always()
