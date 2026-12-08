@@ -18,6 +18,7 @@ from robosuite.utils.mjcf_utils import array_to_string
 from robosuite.utils.transform_utils import convert_quat
 
 from envs.contact import SETTLE_STEPS, contact_parameters, stable_poses
+from envs.deformable import FlexScene, Solid
 from envs.geometry import ORDERS, grid_size, landing_height, place_action
 from envs.geometry import (
     encode_choice_to_action_logits as encode_choice_to_action_logits,
@@ -104,11 +105,11 @@ class BoxPlanning(SingleArmEnv):
         control_freq: int = 20,
         horizon: int = 100,
         ignore_done: bool = True,
-        physics_mode: str | None = None,  # "soft" enables soft contacts; otherwise rigid default
+        physics_mode: str | None = None,
         expose_physics_obs: bool = True,
     ):
         self.physics_mode = "rigid" if physics_mode is None else physics_mode.lower().strip()
-        if self.physics_mode not in ("soft", "rigid"):
+        if self.physics_mode not in ("soft", "rigid", "deformable"):
             raise ValueError(f"Unknown contact mode: {physics_mode}")
         self.expose_physics_obs = bool(expose_physics_obs)
 
@@ -137,13 +138,30 @@ class BoxPlanning(SingleArmEnv):
 
         self.init_box_pose_path = init_box_pose_path
 
-        controller_configs = load_controller_config(
-            custom_fpath=os.path.join(os.path.dirname(__file__), "helpers", "controller.json")
-        )
-
         self.save_video = save_video_path is not None
         self.writer = None
         self.video_path = resolve_video_path(save_video_path)
+
+        self.flex = None
+        if self.physics_mode == "deformable":
+            if init_box_pose_path is not None:
+                raise ValueError("Rigid staging poses are not supported for FEM")
+            self.flex = FlexScene(self.pallet_size)
+            self._setup_boxes()
+        else:
+            self._init_rigid(control_freq, horizon, ignore_done)
+        if self.save_video:
+            try:
+                self.writer = imageio.get_writer(self.video_path, fps=control_freq)
+            except Exception:
+                self.close()
+                raise
+            print(f"[Video] Saving to: {self.video_path}")
+
+    def _init_rigid(self, control_freq, horizon, ignore_done):
+        controller_configs = load_controller_config(
+            custom_fpath=os.path.join(os.path.dirname(__file__), "helpers", "controller.json")
+        )
 
         super().__init__(
             robots=["Panda"],
@@ -163,13 +181,6 @@ class BoxPlanning(SingleArmEnv):
             if (model.body_id2name(index) or "").startswith(("robot", "gripper")):
                 model.body_gravcomp[index] = 1.0
         self._initial_state = self.sim.get_state()
-        if self.save_video:
-            try:
-                self.writer = imageio.get_writer(self.video_path, fps=control_freq)
-            except Exception:
-                self.close()
-                raise
-            print(f"[Video] Saving to: {self.video_path}")
 
     def close(self):
         if getattr(self, "_closed", False):
@@ -179,7 +190,8 @@ class BoxPlanning(SingleArmEnv):
             if self.writer is not None:
                 self.writer.close()
         finally:
-            super().close()
+            if self.flex is None:
+                super().close()
 
     # Model construction
 
@@ -259,7 +271,11 @@ class BoxPlanning(SingleArmEnv):
     def _setup_references(self):
         super()._setup_references()
 
+        self._setup_boxes()
+
+    def _setup_boxes(self):
         self.boxes_ids = []
+        self.materials = {}
         self.id_to_box_obj: dict[int, BoxObject] = {}
 
         self.id_to_properties: dict[int, np.ndarray] = {}
@@ -275,21 +291,50 @@ class BoxPlanning(SingleArmEnv):
             softness_val = float(cfg.get("softness", 1.0))
             mu_val = float(cfg.get("friction", (1.0, 0.005, 0.0001))[0])
 
-            for j in range(len(self.box_obj_list[i])):
-                box_obj = self.box_obj_list[i][j]
-                box_id = self.sim.model.body_name2id(box_obj.root_body)
+            for j in range(cfg["count"]):
+                if self.flex is None:
+                    box_obj = self.box_obj_list[i][j]
+                    box_id = self.sim.model.body_name2id(box_obj.root_body)
+                    self.id_to_box_obj[box_id] = box_obj
+                else:
+                    box_id = len(self.boxes_ids) + 1
+                self.materials[box_id] = cfg
 
                 self.boxes_ids.append(box_id)
-                self.id_to_box_obj[box_id] = box_obj
 
                 # properties: (half_size * 100) + (density / 1000)
-                props = list(np.array(box_obj.size, dtype=np.float32) * 100.0) + [
-                    float(box_obj.density) / 1000.0
+                props = list(np.array(cfg["size"], dtype=np.float32) * 100.0) + [
+                    float(cfg["density"]) / 1000.0
                 ]
                 self.id_to_properties[box_id] = np.array(props, dtype=np.float32)
 
                 self.id_to_softness[box_id] = softness_val
                 self.id_to_friction_mu[box_id] = mu_val
+
+        self.total_box_number = len(self.boxes_ids)
+
+    def sync_mesh(self):
+        """Reproject current surfaces after loading or unloading, including previous boxes."""
+        density = self.obs["pallet_obs_density"]
+        labels = self.obs["pallet_obs_softness"]
+        surface = self.obs["surface_height_m"]
+        density.fill(0)
+        labels.fill(0)
+        surface.fill(0)
+        self.mesh_mask = np.ones(len(self.boxes_on_pallet_id), dtype=np.int8)
+        if not self.boxes_on_pallet_id:
+            return
+        columns = list(self.flex.columns(surface.shape, self.bin_size))
+        levels = (np.arange(self.max_pallet_height) + 0.5) * self.bin_size
+        for bid, (x, y, bottom, top) in columns:
+            surface[x, y] = np.maximum(surface[x, y], top)
+            rows, z = np.where((bottom[:, None] <= levels) & (levels < top[:, None]))
+            indices = (x[rows], y[rows], z)
+            density[indices] = self.id_to_properties[bid][3]
+            if self.expose_physics_obs:
+                labels[indices] = self.id_to_softness[bid]
+        for i, (_, (x, y, _, top)) in enumerate(columns):
+            self.mesh_mask[i] = bool(len(x) and np.all(surface[x, y] <= top + 1e-6))
 
     # Action decoding
 
@@ -322,6 +367,13 @@ class BoxPlanning(SingleArmEnv):
         return True
 
     def get_box_pose(self, box_id: int) -> np.ndarray:
+        if self.flex is not None:
+            index = list(self.flex.solids).index(box_id)
+            points = self.flex.vertices[index]
+            rest = self.flex.rest[index]
+            u, _, vt = np.linalg.svd((points - points.mean(0)).T @ (rest - rest.mean(0)))
+            target = self.boxes_on_pallet_target_pose[box_id][3:]
+            return np.r_[points.mean(0), T.mat2quat(u @ vt @ T.quat2mat(target))]
         box_pos = np.array(self.sim.data.body_xpos[box_id], dtype=np.float32)
         box_quat = convert_quat(
             np.array(self.sim.data.body_xquat[box_id], dtype=np.float32), to="xyzw"
@@ -356,6 +408,10 @@ class BoxPlanning(SingleArmEnv):
     def save_frame(self):
         if not self.save_video:
             return
+        if self.flex is not None:
+            if self.flex.failure != "simulation_error":
+                self.writer.append_data(self.flex.frame())
+            return
         self._update_observables()
         img = self.sim.render(height=720, width=1280, camera_name="frontview")[::-1]
         self.writer.append_data(img)
@@ -372,6 +428,8 @@ class BoxPlanning(SingleArmEnv):
             "size_after_rotate": size_after_rotate.copy(),
             "to_place_density": float(self.id_to_properties[box_id][3]),
         }
+        if self.flex is not None:
+            rec["surface_height_m"] = self.obs["surface_height_m"].copy()
         if "pallet_obs_softness" in self.obs:
             rec["pallet_obs_softness"] = self.obs["pallet_obs_softness"].copy()
             rec["to_place_softness"] = float(self.id_to_softness.get(box_id, 0.0))
@@ -380,13 +438,27 @@ class BoxPlanning(SingleArmEnv):
     # Reward
 
     def reward_func(self, termination_reason: int) -> tuple[float, dict]:
-        info: dict[str, float] = {
-            "termination_reason": int(termination_reason),
+        reason = termination_reason
+        if self.flex is not None and self.flex.failure in (
+            "compression_failure",
+            "simulation_error",
+        ):
+            reason = self.flex.failure
+        info = {
+            "termination_reason": reason,
             "physics_mode": str(self.physics_mode),
             "expose_physics_obs": int(self.expose_physics_obs),
         }
 
-        if termination_reason in (2, 3):
+        if self.flex is not None:
+            info.update(
+                peak_strain=self.flex.peak_strain,
+                box_strains=self.flex.strains.copy(),
+                failure_box=self.flex.failure_box,
+            )
+        if reason == "simulation_error":
+            info["error"] = "Invalid FEM state or MuJoCo solver warning"
+        if reason in (2, 3, "compression_failure"):
             metrics = compute_utilization_volume(self.obs["pallet_obs_density"])
             r = float(metrics["util"])
             info.update(metrics)
@@ -400,16 +472,19 @@ class BoxPlanning(SingleArmEnv):
 
     def reinit(self, rng: np.random.Generator) -> dict:
         self.step_counter = 0
-        self.sim.reset()
-        self.sim.set_state(self._initial_state)
         self.unplaced_box_ids = self.boxes_ids.copy()
         # Shuffle first to preserve the arrival order for existing episode seeds.
         rng.shuffle(self.unplaced_box_ids)
-        for lane, box_id in enumerate(self.unplaced_box_ids):
-            self.park_box(box_id, lane)
-        if hasattr(self, "box_init_pose"):
-            self._reset_boxes_to_init_pose_if_available()
-        self.sim.forward()
+        if self.flex is not None:
+            self.flex = FlexScene(self.pallet_size)
+        else:
+            self.sim.reset()
+            self.sim.set_state(self._initial_state)
+            for lane, box_id in enumerate(self.unplaced_box_ids):
+                self.park_box(box_id, lane)
+            if hasattr(self, "box_init_pose"):
+                self._reset_boxes_to_init_pose_if_available()
+            self.sim.forward()
 
         X, Y = int(self.pallet_size_discrete[0]), int(self.pallet_size_discrete[1])
 
@@ -427,6 +502,9 @@ class BoxPlanning(SingleArmEnv):
         self.footprints = []
         self.boxes_on_pallet_id = []
         self.boxes_on_pallet_target_pose = {}
+        if self.flex is not None:
+            self.obs["surface_height_m"] = np.zeros((X, Y), dtype=np.float32)
+            self.mesh_mask = np.empty(0, np.int8)
         return self.obs
 
     def _reset_boxes_to_init_pose_if_available(self):
@@ -455,8 +533,7 @@ class BoxPlanning(SingleArmEnv):
             return self.invalid("Empty buffer slot")
 
         bid = self.unplaced_box_ids[slot]
-        obj = self.id_to_box_obj[bid]
-        size = grid_size(2 * np.asarray(obj.size), self.bin_size)[ORDERS[rot]]
+        size = grid_size(2 * np.asarray(self.materials[bid]["size"]), self.bin_size)[ORDERS[rot]]
         dx, dy, dz = map(int, size)
         if not self.feasibility.is_within_pallet(x, y, dx, dy):
             return self.invalid("Footprint outside pallet")
@@ -467,13 +544,27 @@ class BoxPlanning(SingleArmEnv):
         if not self.feasibility.supported(pallet, x, y, dx, dy, z):
             return self.invalid("Insufficient support")
 
-        pos = self.target_center(x, y, z, size)
         quat = quat_xyzw_from_order(rot)
+        if self.flex is not None:
+            try:
+                landing = self.feasibility.surface_landing(
+                    self.obs["surface_height_m"], x, y, dx, dy, self.bin_size
+                )
+            except ValueError as exc:
+                return self.invalid(str(exc))
+            pos = (np.array([x, y, 0]) + size / 2) * self.bin_size
+            pos[2] += landing
+        else:
+            pos = self.target_center(x, y, z, size)
         pose = np.concatenate([pos, quat])
         record = self.record_pallet(bid, rot, quat, size) if self.record_transitions else None
-        self.sim.model.body_gravcomp[bid] = 0.0
-        self.place_box(obj, pos, quat)
-        stable = self.settle((bid, pose))
+        if self.flex is not None:
+            solid = Solid(pos, size * self.bin_size, self.materials[bid])
+            stable = self.flex.settle(add=(bid, solid))
+        else:
+            self.sim.model.body_gravcomp[bid] = 0.0
+            self.place_box(self.id_to_box_obj[bid], pos, quat)
+            stable = self.settle((bid, pose))
         density = float(self.id_to_properties[bid][3])
         label = self.id_to_softness[bid]
         footprint = (x, y, z, dx, dy, dz)
@@ -482,14 +573,19 @@ class BoxPlanning(SingleArmEnv):
             self.boxes_on_pallet_id.append(bid)
             self.boxes_on_pallet_target_pose[bid] = pose
             self.footprints.append(footprint)
-            region = np.s_[x : x + dx, y : y + dy, z : z + dz]
-            pallet[region] = density
-            if self.expose_physics_obs:
-                self.obs["pallet_obs_softness"][region] = label
+            if self.flex is not None:
+                self.sync_mesh()
+            else:
+                region = np.s_[x : x + dx, y : y + dy, z : z + dz]
+                pallet[region] = density
+                if self.expose_physics_obs:
+                    self.obs["pallet_obs_softness"][region] = label
             self.update_obs_buffer()
         complete = len(self.boxes_on_pallet_id) == self.total_box_number
         reason = 2 if not stable else 3 if complete else 0
         reward, info = self.reward_func(reason)
+        if self.flex is not None:
+            info["landing_height_m"] = landing
         info.update(
             record_data=record,
             box_density=density,
@@ -516,7 +612,7 @@ class BoxPlanningEnvWrapper(gym.Env):
     def __init__(
         self,
         save_video_path: str | None = None,
-        physics_mode: str | None = None,  # None => rigid default; "soft" => soft; "rigid" => rigid
+        physics_mode: str | None = None,
         expose_physics_obs: bool = True,
     ):
         super().__init__()
@@ -570,6 +666,8 @@ class BoxPlanningEnvWrapper(gym.Env):
             pallet_footprints=spaces.Box(0, max(X, Y, H), (total, 6), np.int32),
             removable_mask=spaces.MultiBinary(total),
         )
+        if self.env.flex is not None:
+            obs_spaces["surface_height_m"] = spaces.Box(0, np.inf, (X, Y), np.float32)
         self.observation_space = spaces.Dict(obs_spaces)
 
     def _observe(self):
@@ -586,8 +684,12 @@ class BoxPlanningEnvWrapper(gym.Env):
         if count:
             boxes[:count] = env.footprints
             if getattr(self, "allow_removal", False):
-                mask[:count] = RemovalFeasibilityChecker.compute_removable_mask(
-                    env.obs["pallet_obs_density"], env.footprints
+                mask[:count] = (
+                    env.mesh_mask
+                    if env.flex is not None
+                    else RemovalFeasibilityChecker.compute_removable_mask(
+                        env.obs["pallet_obs_density"], env.footprints
+                    )
                 )
         env.obs.update(
             front_ids=front,

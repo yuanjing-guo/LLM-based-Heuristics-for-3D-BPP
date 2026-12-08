@@ -27,6 +27,8 @@ class EpisodeResult:
     policy_sha256: str | None = None
     video: str | None = None
     removals: int = 0
+    peak_strain: float | None = None
+    failure_box: int | None = None
 
     @property
     def scored(self):
@@ -35,7 +37,15 @@ class EpisodeResult:
             and self.fallback_reason is None
             and self.requested_policy == self.actual_policy
             and self.term
-            in {"success", "unstable", "policy_exhausted", "cutoff", "truncated", "no_placement"}
+            in {
+                "success",
+                "compression_failure",
+                "unstable",
+                "policy_exhausted",
+                "cutoff",
+                "truncated",
+                "no_placement",
+            }
         )
 
 
@@ -115,8 +125,8 @@ def run_episode_once(
                 term = TERMINATION_REASONS.get(
                     reason, str(reason) if reason is not None else "unknown"
                 )
-                if term == "invalid_action":
-                    error = info.get("error", "Invalid action")
+                if term in ("invalid_action", "simulation_error"):
+                    error = info.get("error", term)
                 break
             if truncated:
                 term = "truncated"
@@ -124,6 +134,7 @@ def run_episode_once(
 
         # Use the same committed occupancy for normal, failed and time-limited rollouts.
         metrics = compute_utilization_volume(env.env.obs["pallet_obs_density"])
+        flex = getattr(env.env, "flex", None)
         return EpisodeResult(
             seed=seed,
             requested_policy=heuristic.name,
@@ -137,6 +148,8 @@ def run_episode_once(
             video=getattr(env.env, "video_path", None),
             error=error,
             removals=getattr(env, "removals", 0),
+            peak_strain=flex.peak_strain if flex else None,
+            failure_box=flex.failure_box if flex else None,
         )
     finally:
         if environment is None:
@@ -151,6 +164,7 @@ def run_episode(
     soft=False,
     expose_physics_obs=True,
     video_dir="video",
+    mode=None,
 ) -> float:
     """Keep the scalar return value used by the interactive debug loop."""
     result = run_episode_once(
@@ -158,7 +172,7 @@ def run_episode(
         max_steps,
         seed,
         save_video,
-        "soft" if soft else "rigid",
+        mode or ("soft" if soft else "rigid"),
         expose_physics_obs,
         video_dir,
         verbose=True,
@@ -168,14 +182,16 @@ def run_episode(
         f"term={result.term} steps={result.steps} n_boxes={result.n_boxes} "
         f"removals={result.removals} fallback={result.fallback_reason or 'none'}"
     )
+    if result.peak_strain is not None:
+        print(f"[FEM] peak_strain={result.peak_strain:.5f} failure_box={result.failure_box}")
     if result.error:
         raise ValueError(result.error)
     return result.util
 
 
-def format_run_banner(heuristic_name, seed, max_steps, soft, no_physics_obs, no_video):
+def format_run_banner(heuristic_name, seed, max_steps, soft, no_physics_obs, no_video, mode=None):
     return (
         f"[Run] Heuristic={heuristic_name} | seed={seed} | max_steps={max_steps} "
-        f"| physics_mode={'soft' if soft else 'rigid'} "
+        f"| physics_mode={mode or ('soft' if soft else 'rigid')} "
         f"| physics_obs={'off' if no_physics_obs else 'on'} | video={'off' if no_video else 'on'}"
     )

@@ -42,12 +42,18 @@ def build_prompt(
     run_context: dict,
 ) -> str:
     ctx = run_context
-    allow_contact = ctx["physics_mode"] == "soft" and ctx["expose_physics_obs"]
+    allow_contact = ctx["physics_mode"] in ("soft", "deformable") and ctx["expose_physics_obs"]
     contact_rule = (
         "Use heur.slot_physics(obs, slot_i) for (softness, friction). Hard labels are in (0, 0.5]. Never classify from density. Use pallet_obs_softness on occupied cells."
         if allow_contact
         else "Do not use buffer_physics or pallet_obs_softness."
     )
+    if ctx["physics_mode"] == "deformable":
+        contact_rule += (
+            " Tetrahedral solids compress under load. surface_height_m is the current top "
+            "surface in metres. Use the updated voxel grid for legal moves. Excessive "
+            "column compression terminates the rollout."
+        )
     schema = ctx.get("action_schema", {})
     protocol = "Return integer (box_slot, rot_id, x, y)."
     if "allow_removal" in schema:

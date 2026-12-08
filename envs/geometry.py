@@ -56,3 +56,25 @@ def encode_choice_to_action_logits(N, X, Y, box_i, rot_i, x_i, y_i, low=-10.0, h
     result = np.full(N + 6 + X + Y, low, dtype=np.float32)
     result[indices + np.array([0, N, N + 6, N + 6 + X])] = high
     return result
+
+
+def mesh_columns(vertices, triangles, shape, pitch, radius):
+    """Intersect vertical rays at cell centres with the deformed boundary triangles."""
+    lo = np.maximum(0, np.floor(vertices[:, :2].min(0) / pitch).astype(int))
+    hi = np.minimum(shape, np.ceil(vertices[:, :2].max(0) / pitch).astype(int))
+    x, y = np.mgrid[lo[0] : hi[0], lo[1] : hi[1]].reshape(2, -1)
+    rays = (np.stack((x, y), axis=1) + 0.5) * pitch
+    a, b, c = vertices[triangles].transpose(1, 0, 2)
+    u, v = b - a, c - a
+    det = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+    valid = abs(det) > 1e-14
+    det = np.where(valid, det, 1)
+    dx, dy = (rays[:, None] - a[:, :2]).transpose(2, 0, 1)
+    s = (dx * v[:, 1] - dy * v[:, 0]) / det
+    t = (dy * u[:, 0] - dx * u[:, 1]) / det
+    hit = valid & (s >= -1e-9) & (t >= -1e-9) & (s + t <= 1 + 1e-9)
+    z = a[:, 2] + s * u[:, 2] + t * v[:, 2]
+    keep = hit.any(axis=1)
+    bottom = np.where(hit, z, np.inf).min(axis=1) - radius
+    top = np.where(hit, z, -np.inf).max(axis=1) + radius
+    return x[keep], y[keep], bottom[keep], top[keep]

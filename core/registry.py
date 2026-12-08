@@ -48,7 +48,7 @@ HISTORICAL = {
     "my_best_v1": "my_best_v1",
     "my_best_heuristic_no_physics": "my_best_heuristic_no_physics",
 }
-SUITES = {"rigid": RIGID, "soft": SOFT}
+SUITES = {"rigid": RIGID, "soft": SOFT, "deformable": SOFT}
 
 
 def benchmark_names(physics_mode: str):

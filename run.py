@@ -2,7 +2,13 @@
 
 import argparse
 
-from core.context import add_task_args, read_task, task_scope
+from core.context import (
+    add_physics_args,
+    add_task_args,
+    physics_mode,
+    read_task,
+    task_scope,
+)
 from core.registry import BUILTINS, build_registry, public_names, resolve_policy
 from core.runner import format_run_banner, run_episode, seed_policy
 
@@ -20,11 +26,11 @@ def parse_args(argv=None):
     parser.add_argument("--debug_start", help="Initial policy name, or 0 for live generation.")
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--soft", action="store_true", help="Use soft contacts.")
     parser.add_argument(
         "--no_physics_obs", action="store_true", help="Zero the extra contact fields."
     )
     parser.add_argument("--no_video", action="store_true")
+    add_physics_args(parser)
     add_task_args(parser)
     args = parser.parse_args(argv)
     if args.seed < 0 or args.max_steps <= 0:
@@ -70,7 +76,13 @@ def _run(args):
         raise SystemExit(str(exc)) from exc
     print(
         format_run_banner(
-            policy.name, args.seed, args.max_steps, args.soft, args.no_physics_obs, args.no_video
+            policy.name,
+            args.seed,
+            args.max_steps,
+            args.soft,
+            args.no_physics_obs,
+            args.no_video,
+            mode=physics_mode(args),
         )
     )
     util = run_episode(
@@ -78,7 +90,7 @@ def _run(args):
         max_steps=args.max_steps,
         seed=args.seed,
         save_video=not args.no_video,
-        soft=args.soft,
+        mode=physics_mode(args),
         expose_physics_obs=not args.no_physics_obs,
     )
     print(f"[Result] util={util:.6f}")

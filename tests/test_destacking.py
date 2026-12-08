@@ -261,3 +261,38 @@ def test_scheduler_rejects_duplicate_reentry_and_conserves_ids():
         assert arrivals.pop(0) == expected
         queue.advance(arrivals, 1)
     assert not arrivals and not queue.pending
+
+
+def test_deformable_unload_rebounds_and_reset_removes_strain():
+    task = {
+        "buffer_size": 3,
+        "boxes": [
+            {"type": 1, "count": 2},
+            {"type": 1, "count": 1, "density": 5000, "young": 180000},
+        ],
+    }
+    with task_scope(task):
+        env = MixedBoxPlanningEnvWrapper(physics_mode="deformable")
+        try:
+            obs, _ = env.reset(seed=17)
+            first = int(np.argmin(obs["buffer"].reshape(-1, 4)[:, 3]))
+            obs, _, done, _, _ = env.step((0, first, 0, 0, 0))
+            assert not done
+            initial = obs["surface_height_m"].max()
+            upper = int(np.argmax(obs["buffer"].reshape(-1, 4)[:, 3]))
+            obs, _, done, _, info = env.step((0, upper, 0, 0, 0))
+            assert not done and info["landing_height_m"] == pytest.approx(initial)
+            assert initial < 0.06
+            assert obs["removable_mask"].tolist() == [0, 1, 0]
+            base = int(obs["pallet_ids"][0])
+            assert env.step((1, 0, 0, 0, 0))[-1]["termination_reason"] == "invalid_action"
+            loaded = info["box_strains"][base]
+            obs, _, done, _, info = env.step((1, 1, 0, 0, 0))
+            assert not done and info["box_strains"][base] < loaded / 2
+            assert obs["pallet_count"] == 1 and obs["removable_mask"][0]
+            obs, *_ = env.step((1, 0, 0, 0, 0))
+            assert not obs["surface_height_m"].any() and not obs["pallet_obs_density"].any()
+            obs, _ = env.reset(seed=17)
+            assert env.env.flex.peak_strain == 0 and not env.env.flex.solids
+        finally:
+            env.close()

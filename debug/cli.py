@@ -1,6 +1,7 @@
 # debug/cli.py
 import importlib
 
+from core.context import physics_mode
 from core.registry import build_registry, public_names, reserved_name, resolve_policy
 from core.runner import format_run_banner, run_episode_once
 from debug.storage import write_archive
@@ -84,6 +85,7 @@ def run_debug_loop(args, registry: dict[str, type], handcrafted_registry: dict[s
                     seed=args.seed,
                     max_steps=args.max_steps,
                     soft=args.soft,
+                    mode=physics_mode(args),
                     no_physics_obs=args.no_physics_obs,
                     no_video=args.no_video,
                 )
@@ -93,7 +95,7 @@ def run_debug_loop(args, registry: dict[str, type], handcrafted_registry: dict[s
                 max_steps=args.max_steps,
                 seed=args.seed,
                 save_video=(not args.no_video),
-                physics_mode="soft" if args.soft else "rigid",
+                physics_mode=physics_mode(args),
                 expose_physics_obs=(not args.no_physics_obs),
                 video_dir="video",
             )
@@ -139,7 +141,7 @@ def run_debug_loop(args, registry: dict[str, type], handcrafted_registry: dict[s
                 "mixed": getattr(heuristic, "mixed", False),
                 "seed": args.seed,
                 "max_steps": args.max_steps,
-                "physics_mode": "soft" if args.soft else "rigid",
+                "physics_mode": physics_mode(args),
                 "physics_obs": "off" if args.no_physics_obs else "on",
             }
             try:

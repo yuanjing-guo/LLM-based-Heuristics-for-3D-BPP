@@ -122,3 +122,34 @@ def test_aligned_rigid_boxes_and_idle_arm():
                 np.testing.assert_allclose(wrapper.env.sim.data.qpos[:7], arm, atol=1e-6)
         finally:
             wrapper.close()
+
+
+def test_deformable_preserves_arrivals_and_observations():
+    queues = []
+    for mode in ("rigid", "soft", "deformable"):
+        wrapper = BoxPlanningEnvWrapper(physics_mode=mode, expose_physics_obs=False)
+        try:
+            obs, _ = wrapper.reset(seed=17)
+            arrivals = wrapper.env.unplaced_box_ids
+            queues.append(np.stack([wrapper.env.id_to_properties[i] for i in arrivals]))
+            assert wrapper.observation_space.contains(obs)
+            assert not obs["buffer_physics"].any()
+            assert ("surface_height_m" in obs) == (mode == "deformable")
+        finally:
+            wrapper.close()
+    for queue in queues[1:]:
+        np.testing.assert_array_equal(queue, queues[0])
+
+
+def test_flex_rotations_preserve_grid_dimensions_and_material_axes():
+    with scene("deformable", size=[0.025, 0.03, 0.035], young=180000) as wrapper:
+        for rot in range(6):
+            wrapper.reset(seed=17)
+            obs, _, done, _, info = wrapper.step([0, 0, rot, 0, 0])
+            assert not done
+            dims = np.array([5, 6, 7])[ORDERS[rot]]
+            np.testing.assert_array_equal(info["footprint"][3:], dims)
+            pose = wrapper.env.get_box_pose(obs["pallet_ids"][0])
+            np.testing.assert_allclose(pose[:3], dims * 0.005, atol=0.0002)
+            assert abs(np.dot(pose[3:], quat_xyzw_from_order(rot))) > 0.999
+            assert np.count_nonzero(obs["pallet_obs_density"]) == 5 * 6 * 7

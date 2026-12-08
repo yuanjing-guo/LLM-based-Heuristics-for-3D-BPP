@@ -178,3 +178,40 @@ def test_effective_task_and_serial_parallel_agree(tmp_path):
         assert rows[0]["timestep"] > 0 and rows[0]["settle_steps"] > 0
         batches.append(rows)
     assert batches[0] == batches[1]
+
+
+def test_deformable_checkpoint_and_mode_isolation(tmp_path):
+    args = [
+        "--task",
+        "configs/dataset3.json",
+        "--heuristics",
+        "first_fit",
+        "--seeds",
+        "17",
+        "23",
+        "--max_steps",
+        "2",
+        "--report_dir",
+        str(tmp_path),
+    ]
+    with pytest.raises(SystemExit):
+        evaluate.parse_args(args + ["--soft", "--deformable"])
+    evaluate.main(args + ["--deformable", "--workers", "2"])
+    log = next(tmp_path.glob("*.jsonl"))
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["protocol"] == "pallet-flex-v1" and row["physics_mode"] == "deformable"
+        assert row["scored"] and 0 < row["peak_strain"] < 1
+        assert row["task"]["boxes"][0]["young"] == 60000
+    log.write_text(log.read_text().splitlines(keepends=True)[0])
+    evaluate.main(args + ["--deformable", "--resume", str(log)])
+    assert [json.loads(line) for line in log.read_text().splitlines()] == rows
+    with pytest.raises(SystemExit, match="Resume mismatch"):
+        evaluate.main(args + ["--soft", "--resume", str(log)])
+
+
+def test_compression_is_scored_but_solver_errors_are_not():
+    for term, scored in [("compression_failure", True), ("simulation_error", False)]:
+        row = runner.EpisodeResult(1, "test", "test", 0.1, 1, 2, term)
+        assert row.scored == scored

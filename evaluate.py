@@ -16,7 +16,14 @@ from multiprocessing.util import Finalize
 from pathlib import Path
 from time import perf_counter
 
-from core.context import add_task_args, protocol_settings, read_task, task_scope
+from core.context import (
+    add_physics_args,
+    add_task_args,
+    physics_mode,
+    protocol_settings,
+    read_task,
+    task_scope,
+)
 from core.registry import benchmark_names, build_registry, resolve_policy
 from core.runner import EpisodeResult, make_env, run_episode_once, seed_policy
 from heuristics.llm_entry import LLMBasedHeuristic
@@ -43,13 +50,13 @@ def parse_args(argv=None):
         help="Record episode wall time excluding model construction.",
     )
     parser.add_argument("--report_dir", type=Path, default=Path("report"))
-    parser.add_argument("--soft", action="store_true", help="Use soft contacts.")
     parser.add_argument("--no_physics_obs", action="store_true", help="Zero extra contact fields.")
     parser.add_argument("--workers", type=int, default=1, help="Independent simulator processes.")
     parser.add_argument("--seed", type=int, help="Reproducible root seed for --rounds.")
     parser.add_argument(
         "--resume", type=Path, help="Append missing trials to a matching JSONL run."
     )
+    add_physics_args(parser)
     add_task_args(parser)
     args = parser.parse_args(argv)
     if args.workers < 1:
@@ -288,7 +295,7 @@ def main(argv=None):
     try:
         args = parse_args(argv)
         task = read_task(args)
-        mode = "soft" if args.soft else "rigid"
+        mode = physics_mode(args)
         classes = select_policies(args.heuristics, mode, build_registry())
         if any(issubclass(cls, LLMBasedHeuristic) for cls in classes) and (
             args.workers > 1 or args.resume

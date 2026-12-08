@@ -52,8 +52,12 @@ class MixedBoxPlanningEnvWrapper(BoxPlanningEnvWrapper):
                 or y
                 or not self.allow_removal
                 or index >= len(env.footprints)
-                or not RemovalFeasibilityChecker.is_top_removable(
-                    env.obs["pallet_obs_density"], env.footprints[index]
+                or not (
+                    env.mesh_mask[index]
+                    if env.flex is not None
+                    else RemovalFeasibilityChecker.is_top_removable(
+                        env.obs["pallet_obs_density"], env.footprints[index]
+                    )
                 )
             ):
                 return self._invalid("Unavailable or occluded removal target")
@@ -70,13 +74,21 @@ class MixedBoxPlanningEnvWrapper(BoxPlanningEnvWrapper):
         bid = env.boxes_on_pallet_id.pop(index)
         del env.boxes_on_pallet_target_pose[bid]
         x, y, z, dx, dy, dz = env.footprints.pop(index)
-        for key in ("pallet_obs_density", "pallet_obs_softness"):
-            env.obs[key][x : x + dx, y : y + dy, z : z + dz] = 0
-        env.park_box(bid, self.staging_lanes[bid])
+        if env.flex is None:
+            for key in ("pallet_obs_density", "pallet_obs_softness"):
+                env.obs[key][x : x + dx, y : y + dy, z : z + dz] = 0
+            env.park_box(bid, self.staging_lanes[bid])
         self.removals += 1
         self.scheduler.advance(env.unplaced_box_ids, self.N_visible_boxes, bid)
         env.update_obs_buffer()
-        unstable = not env.settle()
+        if env.flex is not None:
+            unstable = not env.flex.settle(remove=bid)
+            if env.flex.failure != "simulation_error":
+                env.sync_mesh()
+            else:
+                env.mesh_mask = np.delete(env.mesh_mask, index)
+        else:
+            unstable = not env.settle()
         reward, info = env.reward_func(2 if unstable else 0)
         info.update(removed_box_id=int(bid), removed_index=index)
         env.save_frame()

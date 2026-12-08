@@ -70,6 +70,14 @@ class FeasibilityChecker:
 
         return (x >= 0) and (y >= 0) and (x + dx <= self.X) and (y + dy <= self.Y)
 
+    def surface_landing(self, surface, x, y, dx, dy, pitch):
+        """Use continuous height for release and the same quantized support as the policy."""
+        patch = surface[x : x + dx, y : y + dy]
+        level = np.rint(patch / pitch)
+        if np.mean(level == level.max()) < self.min_support_ratio:
+            raise ValueError("Insufficient deformed support")
+        return float(patch.max())
+
     def height_ok(self, z: int, dz: int) -> bool:
         """
         HARD constraint:

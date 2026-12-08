@@ -3,7 +3,7 @@
 [![Evaluation tests](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/tests.yml/badge.svg)](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/tests.yml)
 [![Docker simulation](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/docker.yml/badge.svg)](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/docker.yml)
 
-Evaluate human-guided packing heuristics on a fixed pallet in MuJoCo and robosuite. The simulator places rigid boxes directly at grid targets, steps the contact dynamics and scores retained volume. Online policies can remove exposed boxes and return them to the queue.
+Evaluate human-guided packing heuristics on a fixed pallet in MuJoCo and robosuite. The simulator places rigid or deformable boxes at grid targets, steps the dynamics and scores retained voxel occupancy. Online policies can remove exposed boxes and return them to the queue.
 
 [Presentation](slides/LLM-based-Heuristics-for-3D-BPP.pptx) · [Simulation](env.py) · [Policy API](heuristics/base.py) · [Experiment records](report/README.md)
 
@@ -23,6 +23,19 @@ docker compose run --rm benchmark
 - Open [the local demo](http://127.0.0.1:8000) to switch contact models, change the visible buffer and replay episodes. Stop it with `docker compose down`.
 - `simulation` records one episode under `video/`. The demo writes to `video_demo/`. `benchmark` compares removal off/on for seven paired seeds on D1 with one visible box. The CLI accepts all three presentation tasks.
 - For native Python 3.10, install `requirements.txt` or `requirements-demo.txt` in a fresh environment. On headless Linux use `PYNPUT_BACKEND=dummy MUJOCO_GL=glx xvfb-run -a python run.py --list`. See [CI](.github/workflows/tests.yml) for system packages.
+
+## Deformable solids · `pallet-flex-v1`
+
+```bash
+docker compose run --rm simulation python run.py --deformable --task configs/dataset1.json --heuristic worker_guidance_specific_soft_v2 --seed 17
+docker compose run --rm benchmark python evaluate.py --deformable --task configs/dataset1.json --heuristics before_training_soft_v2,expert_guidance_soft_v2 --seeds 17 23 --workers 2 --report_dir results/flex
+```
+
+- The [FEM backend](envs/deformable.py) uses MuJoCo 3.1.4 `mujoco.elasticity.solid` with 27 nodes and 48 tetrahedra per box. It restores retained displacements and velocities after each placement or removal. Each action integrates up to 160 ms at 0.25 ms per step, checking every 1 ms.
+- The task specifies `young` (60,000 or 180,000 Pa), `poisson` (0.2), `damping` (0.0004) and `critical_strain` (0.12). These are synthetic elastic solids. The softness label is policy metadata. No cardboard calibration, plastic damage, buckling or fracture is implied.
+- `surface_height_m` samples the deformed boundary at 1 cm cell centres. Its maximum under the footprint sets release height. The 80% support rule and score use reprojected voxels. `pallet_footprints` keeps the placement history. Vertical removal uses mesh clearance.
+- `peak_strain` measures the largest fractional shortening between opposite ends of an initially vertical node column. Crossing the per-box limit gives `compression_failure` and `failure_box`. Lateral drift over 1 cm or fitted rotation over 10° gives `unstable`. Failed placements retain the previous score. Inverted elements and numerical warnings give an unscored `simulation_error`.
+- [Controlled tests](tests/test_deformable.py) compare loads, offsets, stiffness, mesh and time step. Run `python -m pytest -q tests/test_deformable.py tests/test_destacking.py`. Use the CLI for FEM. The web demo retains the two presentation modes.
 
 ## Presentation protocol
 

@@ -9,6 +9,12 @@ from threading import RLock
 from robosuite import macros
 
 from envs.contact import (
+    FLEX_CONTACT,
+    FLEX_DT,
+    FLEX_DURATION,
+    FLEX_GRID,
+    FLEX_PROTOCOL,
+    FLEX_RADIUS,
     MAX_DISPLACEMENT,
     MAX_TILT_RAD,
     PROTOCOL,
@@ -24,19 +30,27 @@ _DEFAULT_BUFFER = TaskConfig.buffer_size
 
 
 def protocol_settings(mode):
+    flex = mode == "deformable"
     return dict(
-        protocol=PROTOCOL,
+        protocol=FLEX_PROTOCOL if flex else PROTOCOL,
         bin_size=TaskConfig.bin_size,
         pallet_size=TaskConfig.pallet.size,
         height_bins=TaskConfig.pallet.max_pallet_height,
-        timestep=macros.SIMULATION_TIMESTEP,
-        settle_steps=SETTLE_STEPS,
+        timestep=FLEX_DT if flex else macros.SIMULATION_TIMESTEP,
+        settle_steps=round(FLEX_DURATION / FLEX_DT) if flex else SETTLE_STEPS,
         max_displacement=MAX_DISPLACEMENT,
         max_rotation_rad=float(MAX_TILT_RAD),
         min_support=MIN_SUPPORT,
-        contact=[
-            contact_parameters(mode, b["softness"]) for b in TaskConfig.box.type_dict.values()
-        ],
+        contact={
+            **FLEX_CONTACT,
+            "grid": FLEX_GRID,
+            "radius": FLEX_RADIUS,
+            "check_interval_s": 0.001,
+            "solver": "CG",
+            "iterations": 25,
+        }
+        if flex
+        else [contact_parameters(mode, b["softness"]) for b in TaskConfig.box.type_dict.values()],
     )
 
 
@@ -55,7 +69,7 @@ def collect_run_context(
     env = env_wrapper.env
     x, y = map(int, env.pallet_size_discrete[:2])
     context = {
-        "protocol": PROTOCOL,
+        "protocol": FLEX_PROTOCOL if env.physics_mode == "deformable" else PROTOCOL,
         "seed": seed,
         "max_steps": max_steps,
         "physics_mode": env.physics_mode,
@@ -81,6 +95,10 @@ def collect_run_context(
             for key, value in env.obs.items()
         },
     }
+    if env.physics_mode == "deformable":
+        context["termination_reasons"].update(
+            {k: k for k in ("compression_failure", "simulation_error")}
+        )
     if hasattr(env_wrapper, "allow_removal"):
         context["action_schema"] = {
             "return_tuple": "(op, index, rot_id, x, y)",
@@ -88,6 +106,18 @@ def collect_run_context(
             "cooldown": env_wrapper.cooldown,
         }
     return context
+
+
+def physics_mode(args):
+    if getattr(args, "deformable", False):
+        return "deformable"
+    return "soft" if args.soft else "rigid"
+
+
+def add_physics_args(parser):
+    physics = parser.add_mutually_exclusive_group()
+    physics.add_argument("--soft", action="store_true", help="Use compliant rigid contacts.")
+    physics.add_argument("--deformable", action="store_true", help="Use tetrahedral FEM solids.")
 
 
 def add_task_args(parser):
@@ -136,7 +166,19 @@ def validate_task(config, buffer_size=None):
                 not isinstance(box, dict)
                 or type(box.get("type")) is not int
                 or box["type"] not in _TEMPLATES
-                or set(box) - {"type", "count", "density", "softness", "size", "friction"}
+                or set(box)
+                - {
+                    "type",
+                    "count",
+                    "density",
+                    "softness",
+                    "size",
+                    "friction",
+                    "young",
+                    "poisson",
+                    "damping",
+                    "critical_strain",
+                }
             ):
                 raise ValueError(f"Invalid box type or fields: {box!r}")
             for key, value in box.items():
@@ -149,8 +191,15 @@ def validate_task(config, buffer_size=None):
                             2 * v / TaskConfig.bin_size, round(2 * v / TaskConfig.bin_size)
                         ):
                             raise ValueError("Full box dimensions must be whole grid cells")
+                elif key in ("poisson", "damping"):
+                    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                        raise ValueError(f"Invalid {key}")
+                    if key == "poisson" and value >= 0.5:
+                        raise ValueError("Poisson ratio must be in [0, 0.5)")
                 else:
                     _positive(value, key, key in ("type", "count"))
+                    if key == "critical_strain" and value >= 1:
+                        raise ValueError("Critical strain must be in (0, 1)")
     boxes = []
     for spec in config.get("boxes", [{"type": k} for k in _TEMPLATES]):
         template = _TEMPLATES[spec["type"]]
