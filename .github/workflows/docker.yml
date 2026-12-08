@@ -19,6 +19,7 @@ jobs:
           docker image inspect llm-bpp:local --format 'Image size in bytes {{.Size}}'
 
       - name: Check the standalone image without a checkout mount or network
+        timeout-minutes: 3
         run: |
           docker run --rm --network none llm-bpp:local python -c \
             'import os, demo.web.app; assert os.getuid() != 0; assert not os.path.exists(".git")'

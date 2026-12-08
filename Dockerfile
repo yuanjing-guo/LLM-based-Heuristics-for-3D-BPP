@@ -22,7 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libgl1-mesa-dri libglx-mesa0 libglfw3 libglib2.0-0 \
-        libsm6 libxext6 libxrender1 xauth xvfb util-linux \
+        libsm6 libxext6 libxrender1 xauth xvfb util-linux tini \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=dependencies /install/ /usr/local/
@@ -32,9 +32,10 @@ WORKDIR /workspace
 COPY --chown=1000:1000 . .
 RUN chown 1000:1000 /workspace
 
+# Give xvfb-run a non-PID-1 parent for its X server readiness signal.
 # A Linux bind mount can have a different owner on each workstation.
 # Drop privileges before starting either the X server or the Python process.
 ENTRYPOINT ["/bin/sh", "-ec", \
-    "set -- xvfb-run -a \"$@\"; if [ \"$(id -u)\" = 0 ]; then set -- setpriv --reuid=$(stat -c %u .) --regid=$(stat -c %g .) --clear-groups --no-new-privs \"$@\"; fi; exec \"$@\"", \
+    "set -- tini -g -- xvfb-run -a \"$@\"; if [ \"$(id -u)\" = 0 ]; then set -- setpriv --reuid=$(stat -c %u .) --regid=$(stat -c %g .) --clear-groups --no-new-privs \"$@\"; fi; exec \"$@\"", \
     "--"]
 CMD ["python", "run.py", "--list"]

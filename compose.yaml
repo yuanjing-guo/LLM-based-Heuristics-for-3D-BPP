@@ -4,7 +4,6 @@ name: llm-bpp
 x-runtime: &runtime
   image: llm-bpp:local
   pull_policy: never
-  init: true
   security_opt:
     - no-new-privileges:true
   environment:
