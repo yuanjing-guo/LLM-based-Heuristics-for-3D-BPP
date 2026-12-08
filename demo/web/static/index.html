@@ -261,8 +261,8 @@
       byId("removals").textContent = row.removals;
       byId("count").textContent = row.steps;
       const label = row.scored ? "Scored" : "Unscored · " + (row.fallback_reason || row.term);
-      byId("result").textContent = [label, row.protocol, row.actual_policy, row.settings.physics,
-        row.settings.buffer_size + " visible", "seed " + row.seed, row.term].join(" · ");
+      byId("result").textContent = [label, row.actual_policy, row.settings.physics,
+        row.settings.buffer_size + " visible", "seed " + row.seed, row.term, row.protocol].join(" · ");
       lastVideo = row.video;
       byId("empty").textContent = "Video was off for this episode. Select a saved recording to replay it.";
       await recordings(lastVideo);
