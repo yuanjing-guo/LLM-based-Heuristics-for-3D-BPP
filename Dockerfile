@@ -1,3 +1,12 @@
+FROM python:3.10-slim-bookworm AS dependencies
+
+# pynput pulls in evdev on Linux, which needs the kernel input headers to build.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc libc6-dev linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt requirements-demo.txt ./
+RUN python -m pip install --no-cache-dir --no-compile --prefix=/install -r requirements-demo.txt
+
 FROM python:3.10-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -16,11 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libsm6 libxext6 libxrender1 xauth xvfb util-linux \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
-COPY requirements.txt requirements-demo.txt ./
-RUN python -m pip install --no-cache-dir -r requirements-demo.txt \
-    && python -m pip check
+COPY --from=dependencies /install/ /usr/local/
+RUN python -m pip check
 
+WORKDIR /workspace
 COPY --chown=1000:1000 . .
 RUN chown 1000:1000 /workspace
 
