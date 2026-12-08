@@ -1,4 +1,6 @@
-# Paired benchmark results
+# Exploratory runs and historical archive
+
+For the 100-seed evaluation, see the [held-out benchmark](benchmark.md) and [episode CSV](benchmark.csv). The 234 exploratory episodes below informed the choice of comparisons and are excluded from that benchmark.
 
 8 December 2026 · [192 main episodes](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/runs/48136778370) · [42 sensitivity episodes](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/runs/48137235919) · [Reproduce](#reproduce) · [Historical archive](#historical-archive)
 
