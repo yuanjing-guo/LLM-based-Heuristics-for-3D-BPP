@@ -2,7 +2,7 @@
 import argparse
 
 from core.context import add_task_args, read_task, task_scope
-from core.registry import BUILTINS, build_registry, resolve_policy
+from core.registry import BUILTINS, build_registry, public_names, resolve_policy
 from core.runner import format_run_banner, run_episode, seed_policy
 
 
@@ -10,7 +10,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--heuristic", help="Registered name or trusted module:Class.")
-    mode.add_argument("--list", action="store_true", help="List registered policies and exit.")
+    mode.add_argument("--list", action="store_true", help="List current policies. Historical names remain runnable explicitly.")
     mode.add_argument("--debug", action="store_true", help="Start interactive policy editing.")
     parser.add_argument("--debug_start", help="Initial policy name, or 0 for live generation.")
     parser.add_argument("--max_steps", type=int, default=200)
@@ -40,11 +40,11 @@ def main(argv=None):
 def _run(args):
     registry = build_registry()
     if args.list:
-        for name, cls in sorted(registry.items()):
-            if name == cls.name:
-                actions = "PLACE + REMOVE" if getattr(cls, "mixed", False) and getattr(
-                    cls, "allow_removal", True) else "PLACE"
-                print(f"{name:34} {actions}")
+        print(f"{'POLICY':34} ACTIONS")
+        for name in public_names(registry):
+            cls = registry[name]
+            mixed = getattr(cls, "mixed", False) and getattr(cls, "allow_removal", True)
+            print(f"{name:34} {'PLACE + REMOVE' if mixed else 'PLACE'}")
         return
     seed_policy(args.seed)
     if args.debug:
