@@ -53,7 +53,7 @@ def evaluate_episode(policy, seed, **options):
         term = "boundary_oob" if "[OutOfBounds]" in str(exc) else "exception"
         return EpisodeResult(
             seed=seed, requested_policy=policy.name, actual_policy=getattr(policy, "actual_policy", policy.name),
-            util=None, n_boxes=None, steps=0, term=term,
+            util=None, n_boxes=None, steps=None, term=term,
             fallback_reason=getattr(policy, "fallback_reason", None),
             error=f"{type(exc).__name__}: {exc}", policy_sha256=getattr(policy, "policy_sha256", None),
         )

@@ -14,7 +14,7 @@ class EpisodeResult:
     actual_policy: str
     util: Optional[float]
     n_boxes: Optional[int]
-    steps: int
+    steps: Optional[int]
     term: str
     fallback_reason: Optional[str] = None
     error: Optional[str] = None
