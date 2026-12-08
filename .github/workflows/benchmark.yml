@@ -1,0 +1,179 @@
+name: Paired benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        name: Split the longest comparisons into smaller seed batches
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          parts = {"rigid": [4, 4, 10], "soft": [2, 2, 4],
+                   "online": [1, 1, 2], "sensitivity": [1, 1, 2]}
+          batches = [
+              dict(suite=suite, dataset=d, part=i, parts=n)
+              for suite, counts in parts.items()
+              for d in (3, 1, 2)
+              for n in [counts[d - 1]]
+              for i in range(n)
+          ]
+          print("matrix=" + json.dumps({"include": batches}))
+          PY
+
+  run:
+    needs: plan
+    name: ${{ matrix.suite }}-d${{ matrix.dataset }}-p${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PYNPUT_BACKEND: dummy
+      MUJOCO_GL: glx
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      DATASET: ${{ matrix.dataset }}
+      SUITE: ${{ matrix.suite }}
+      PART: ${{ matrix.part }}
+      PARTS: ${{ matrix.parts }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install headless simulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgl1 libgl1-mesa-dri
+          python -m pip install -r requirements.txt
+      - name: Run matched seeds
+        shell: bash
+        run: |
+          task="configs/dataset$DATASET.json"
+          options=()
+          case "$SUITE" in
+            rigid) policies=best_fit,before_training,worker_guidance,expert_guidance,expert_guidance_2,expert_guidance_3 ;;
+            soft)
+              policies=before_training_soft,worker_guidance_simple_soft,worker_guidance_specific_soft,expert_guidance_soft
+              options=(--soft) ;;
+            online|sensitivity)
+              policies=destacking_off,destacking_on
+              options=(--soft --buffer_size 1) ;;
+          esac
+          mapfile -t seeds < <(jq -r --argjson p "$PART" --argjson n "$PARTS" \
+            'to_entries[] | select(.key % $n == $p) | .value' configs/benchmark_seeds.json)
+          test "${#seeds[@]}" -eq "$((100/PARTS))"
+          if [[ "$SUITE" == sensitivity ]]; then
+            task_json=$(jq '(.boxes[] | select(.softness == 0.9) | .softness) = 1.8' "$task")
+            exec <<< "$task_json"
+            task=/dev/stdin
+          fi
+          python evaluate.py --task "$task" --heuristics "$policies" "${options[@]}" \
+            --seeds "${seeds[@]}" --workers 4 --max_steps 200 --record_time --report_dir results
+      - name: Check and print episode records
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          suite = os.environ["SUITE"]
+          task = json.loads(Path("configs/dataset" + os.environ["DATASET"] + ".json").read_text())
+          if suite in ("online", "sensitivity"):
+              task["buffer_size"] = 1
+          if suite == "sensitivity":
+              for box in task["boxes"]:
+                  if box["softness"] == 0.9:
+                      box["softness"] = 1.8
+          path, = Path("results").glob("*.jsonl")
+          rows = [json.loads(line) for line in path.read_text().splitlines()]
+          for row in rows:
+              assert row["task"] == task and row["physics_mode"] == ("rigid" if suite == "rigid" else "soft")
+              assert row["expose_physics_obs"] and not row["save_video"] and row["max_steps"] == 200
+              print("TRIAL", json.dumps({k: row[k] for k in (
+                  "seed", "requested_policy", "actual_policy", "scored", "util", "n_boxes", "term",
+                  "steps", "removals", "episode_seconds", "fallback_reason", "error", "experiment_id")}))
+          count = {"rigid": 6, "soft": 4, "online": 2, "sensitivity": 2}[suite]
+          assert len(rows) == count * 100 // int(os.environ["PARTS"])
+          assert len({(r["seed"], r["requested_policy"]) for r in rows}) == len(rows)
+          assert all(r["scored"] and r["requested_policy"] == r["actual_policy"] for r in rows)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.suite }}-d${{ matrix.dataset }}-p${{ matrix.part }}
+          path: results/
+          if-no-files-found: error
+
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYNPUT_BACKEND: dummy
+      MUJOCO_GL: glx
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Record the first held-out seed on D2
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgl1 libgl1-mesa-dri xvfb xauth
+          python -m pip install -r requirements.txt
+          xvfb-run -a python evaluate.py --task configs/dataset2.json --buffer_size 1 --soft \
+            --heuristics best_fit,destacking_off,destacking_on --save_video \
+            --seeds "$(jq '.[0]' configs/benchmark_seeds.json)" --report_dir results
+          cat results/*.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replay-d2
+          path: |
+            results/*.jsonl
+            video/*.mp4
+          if-no-files-found: error
+
+  summarize:
+    needs: [run, replay]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Validate the complete grid and regenerate figures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          python -m pip install numpy==1.24.3 matplotlib==3.8.4
+          python analysis/benchmark.py --artifacts results --figures --replay results/replay-d2 \
+            >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-summary
+          path: |
+            report/benchmark.csv
+            assets/benchmark.svg
+            assets/destacking.svg
+            assets/comparison.gif
+          if-no-files-found: error
