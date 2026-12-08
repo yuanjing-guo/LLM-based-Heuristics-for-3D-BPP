@@ -59,14 +59,14 @@ jobs:
           done
 
   benchmark:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/experiments/'))
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         dataset: [1, 2, 3]
-        suite: [sensitivity]
+        suite: [rigid, soft, online, sensitivity]
     env:
       PYNPUT_BACKEND: dummy
       MUJOCO_GL: glx
