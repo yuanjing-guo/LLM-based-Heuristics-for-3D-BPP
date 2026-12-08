@@ -27,7 +27,6 @@
 
 import copy
 import os
-import random
 import argparse
 from datetime import datetime
 from typing import Dict, Tuple, Optional
@@ -60,7 +59,7 @@ def resolve_video_path(path: Optional[str]) -> Optional[str]:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     base, ext = os.path.splitext(path)
     ext = ext or ".mp4"
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
     return f"{base}__{timestamp}{ext}"
 
 
@@ -220,10 +219,7 @@ class BoxPlanning(SingleArmEnv):
         # --- Video config ---
         self.save_video = save_video_path is not None
         self.writer = None
-        if self.save_video:
-            final_video_path = resolve_video_path(save_video_path)
-            self.writer = imageio.get_writer(final_video_path, fps=control_freq)
-            print(f"[Video] Saving to: {final_video_path}")
+        self.video_path = resolve_video_path(save_video_path)
 
         super().__init__(
             robots=["Panda"],
@@ -236,6 +232,25 @@ class BoxPlanning(SingleArmEnv):
             control_freq=control_freq,
             ignore_done=ignore_done,
         )
+
+        self._initial_state = self.sim.get_state()
+        if self.save_video:
+            try:
+                self.writer = imageio.get_writer(self.video_path, fps=control_freq)
+            except Exception:
+                self.close()
+                raise
+            print(f"[Video] Saving to: {self.video_path}")
+
+    def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            if self.writer is not None:
+                self.writer.close()
+        finally:
+            super().close()
 
     # ---------------------------
     # Model construction
@@ -326,7 +341,17 @@ class BoxPlanning(SingleArmEnv):
                 self.box_obj_list[i].append(box_obj)
                 self.total_box_number += 1
 
+    def _sample_box_position(self, rng, box_obj, type_index):
+        offset = np.array([
+            rng.uniform(-0.7, 0.7),
+            rng.uniform(-0.7, -0.3),
+            rng.uniform(0, 0.2) + (self.n_box_types - 1 - type_index) * 0.05,
+        ], dtype=np.float32)
+        return self.table_offset - box_obj.bottom_offset + offset
+
     def _load_boxes_random_pose(self):
+        # MuJoCo needs initial poses at model compilation, before Gymnasium has a seed.
+        bootstrap = np.random.default_rng(0)
         self.total_box_number = 0
         self.box_obj_list = [[] for _ in range(self.n_box_types)]
 
@@ -336,18 +361,8 @@ class BoxPlanning(SingleArmEnv):
                 box_name = f"{box_type}_{j}"
                 box_obj = self.create_box(box_type, box_name)
 
-                init_x = random.uniform(-0.7, 0.7)
-                init_y = random.uniform(-0.7, -0.3)
-                init_z = random.uniform(0, 0.2) + (self.n_box_types - 1 - i) * 0.05
-
-                box_obj.get_obj().set(
-                    "pos",
-                    array_to_string(
-                        self.table_offset - box_obj.bottom_offset
-                        + np.array([init_x, init_y, init_z], dtype=np.float32)
-                    ),
-                )
-
+                position = self._sample_box_position(bootstrap, box_obj, i)
+                box_obj.get_obj().set("pos", array_to_string(position))
                 self.box_obj_list[i].append(box_obj)
                 self.total_box_number += 1
 
@@ -586,12 +601,20 @@ class BoxPlanning(SingleArmEnv):
     # ---------------------------
 
     def reinit(self, rng: np.random.Generator) -> Dict:
-        # Reset step numbering each episode
         self.step_counter = 0
-        self._reset_boxes_to_init_pose_if_available()
-
-        self.unplaced_box_ids = copy.copy(self.boxes_ids)
+        self.sim.reset()
+        self.sim.set_state(self._initial_state)
+        self.unplaced_box_ids = self.boxes_ids.copy()
+        # Shuffle first to preserve the arrival order for existing episode seeds.
         rng.shuffle(self.unplaced_box_ids)
+        if hasattr(self, "box_init_pose"):
+            self._reset_boxes_to_init_pose_if_available()
+        else:
+            identity = np.array([0., 0., 0., 1.])
+            for i, group in enumerate(self.box_obj_list):
+                for box_obj in group:
+                    self.place_box(box_obj, self._sample_box_position(rng, box_obj, i), identity)
+        self.sim.forward()
 
         X, Y = int(self.pallet_size_discrete[0]), int(self.pallet_size_discrete[1])
 
@@ -838,6 +861,9 @@ class BoxPlanningEnvWrapper(gym.Env):
         super().reset(seed=seed)
         obs = self.env.reinit(rng=self.np_random)
         return obs, {}
+
+    def close(self):
+        self.env.close()
 
     @property
     def pallet_size_discrete(self):
