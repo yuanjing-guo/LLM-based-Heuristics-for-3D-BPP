@@ -1,0 +1,10 @@
+# Headless rollouts on Python 3.10. Training is optional.
+numpy==1.24.3
+scipy==1.10.1
+numba==0.58.1
+gymnasium==0.29.1
+imageio==2.34.1
+imageio-ffmpeg==0.5.1
+robosuite==1.4.1
+mujoco==3.1.4
+opencv-python==4.9.0.80

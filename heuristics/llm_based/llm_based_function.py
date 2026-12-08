@@ -34,6 +34,18 @@ def build_prompt(previous_code: Optional[str], feedback: Optional[str],
         "You may use buffer_physics (softness, friction per slot) and pallet_obs_softness."
         if allow_contact else "Do not use buffer_physics or pallet_obs_softness."
     )
+    schema = ctx.get("action_schema", {})
+    protocol = "Return integer (box_slot, rot_id, x, y)."
+    exhausted = "(0, 0, 0, 0)"
+    if "allow_removal" in schema:
+        protocol = f"""Return exactly five integers. PLACE = (0, slot, rot_id, x, y).
+REMOVE = (1, index, 0, 0, 0) only for an index < int(obs['pallet_count'])
+with obs['removable_mask'][index] == 1. Pallet indices shift after removal.
+Use obs['pallet_ids'] and obs['front_ids'] for persistent IDs (-1 means empty).
+Footprints have columns x, y, z, dx, dy, dz. Removed boxes return after a
+{schema['cooldown']}-step cooldown when a slot opens. Use heur.state (dict reset
+per episode) to avoid removal loops. Prefer a hard base below soft boxes."""
+        exhausted = "(0, 0, 0, 0, 0)"
     prompt = f"""Design an online top-loading 3D packing heuristic.
 Maximize the fraction of the pallet volume occupied by stable boxes.
 physics_mode={ctx['physics_mode']}
@@ -43,7 +55,7 @@ Observation schema: {ctx['obs_schema']}
 {contact_rule}
 
 Return only def llm_policy(heur, obs) with its Python body. No imports or classes.
-NumPy is available as np. Return integer (box_slot, rot_id, x, y).
+NumPy is available as np. {protocol}
 Use explicit array reductions, never implicit array truth values.
 For slot_i in range(obs['buffer'].size // heur.n_properties):
 - Skip heur.slot_is_empty(obs, slot_i).
@@ -57,7 +69,7 @@ For slot_i in range(obs['buffer'].size // heur.n_properties):
     occupied = np.any(pallet[x:x+dx, y:y+dy, :] > 0, axis=(0, 1))
     z = int(np.flatnonzero(occupied)[-1] + 1) if np.any(occupied) else 0
 - Require z + dz <= heur.H and heur.feasibility.is_feasible(pallet, x, y, dx, dy, dz, z).
-If no feasible action exists, return (0, 0, 0, 0).
+If no feasible action exists, return {exhausted}.
 """
     if not previous_code and not feedback and not feedback_history:
         return prompt + "Scan in deterministic order and return the first feasible action.\n"

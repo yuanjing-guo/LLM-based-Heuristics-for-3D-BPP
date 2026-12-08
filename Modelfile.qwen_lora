@@ -1,0 +1,9 @@
+FROM ./models/Qwen2.5-7B-Instruct-lora-merged
+
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9
+PARAMETER num_predict 2048
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|endoftext|>"
+
+SYSTEM """Generate only the requested Python policy function. Follow the supplied action and observation schema."""

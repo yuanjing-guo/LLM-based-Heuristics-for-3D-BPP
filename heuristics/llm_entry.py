@@ -7,6 +7,7 @@ import numpy as np
 from heuristics.base import BaseHeuristic
 from heuristics.floor_building import FloorBuilding
 from heuristics.llm_based.llm_based_function import generate_heuristic
+from heuristics.llm_based.llm_interface import is_ollama
 
 
 class LLMBasedHeuristic(BaseHeuristic):
@@ -16,7 +17,9 @@ class LLMBasedHeuristic(BaseHeuristic):
         super().__init__()
         self.api_url = os.getenv("LLM_API_URL", "https://api.deepseek.com/v1/chat/completions")
         self.api_key = os.getenv("LLM_API_KEY", "")
-        self.model = os.getenv("LLM_MODEL", "deepseek-chat")
+        default = "qwen_lora" if is_ollama(self.api_url) else "deepseek-chat"
+        self.model = os.getenv("LLM_MODEL", default)
+        self.state = {}
         self._context = None
         self._feedback_history = []
         self._policy = None
@@ -49,15 +52,27 @@ class LLMBasedHeuristic(BaseHeuristic):
         self._feedback_history.append(feedback)
 
     def reset(self):
+        self.state = {}
         if self.fallback_reason:
             self._fallback.reset()
+        elif self.current_code:
+            # Generated functions may attach memory to themselves or their globals.
+            self._compile(self.current_code)
+
+    def _compile(self, code):
+        namespace = {"np": np}
+        exec(compile(code, "<llm_policy>", "exec"), namespace)
+        self._policy = namespace["llm_policy"]
 
     def __call__(self, obs):
         if self.fallback_reason:
             return self._fallback(obs)
         if self._policy is None:
             raise RuntimeError("Call prepare with the current episode context before inference")
-        return self.encode_action_logits(*self._policy(self, obs))
+        return self._encode(self._policy(self, obs))
+
+    def _encode(self, action):
+        return self.encode_action_logits(*action)
 
     def _use_fallback(self, reason):
         self._policy = self.current_code = self.policy_sha256 = None
@@ -65,7 +80,7 @@ class LLMBasedHeuristic(BaseHeuristic):
         print(f"[LLM] {reason}. Using {self.actual_policy}.")
 
     def _generate(self, feedback=None):
-        if not self.api_key:
+        if not self.api_key and not is_ollama(self.api_url):
             return self._use_fallback("missing_api_key")
         try:
             code = generate_heuristic(
@@ -75,13 +90,27 @@ class LLMBasedHeuristic(BaseHeuristic):
             if not code:
                 return self._use_fallback("generation_failed")
             # Live generation executes trusted Python. Keep it out of the source tree.
-            namespace = {"np": np}
-            exec(compile(code, "<llm_policy>", "exec"), namespace)
-            self._policy = namespace["llm_policy"]
-        except (SyntaxError, ValueError, TypeError, KeyError) as exc:
+            self._compile(code)
+        except (SyntaxError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
             return self._use_fallback(f"invalid_generation:{type(exc).__name__}")
         except OSError as exc:
             return self._use_fallback(f"request_failed:{type(exc).__name__}")
         self.fallback_reason = None
         self.current_code = code
         self.policy_sha256 = hashlib.sha256(code.encode()).hexdigest()
+
+
+class MixedLLMHeuristic(LLMBasedHeuristic):
+    """Generate an explicit PLACE/REMOVE policy using the live observation schema."""
+
+    name = "llm_mixed"
+    mixed = True
+
+    def __init__(self):
+        super().__init__()
+        from heuristics.llm_archives.worked1 import Worked1
+
+        self._fallback = Worked1()
+
+    def _encode(self, action):
+        return np.asarray(action)

@@ -1,14 +1,16 @@
 """Run one packing episode or start the interactive policy editor."""
 import argparse
 
-from core.registry import BUILTINS, build_registry
+from core.context import add_task_args, read_task, task_scope
+from core.registry import BUILTINS, build_registry, resolve_policy
 from core.runner import format_run_banner, run_episode
 
 
-def parse_args(all_heuristics):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--heuristic", choices=all_heuristics)
+    mode.add_argument("--heuristic", help="Registered name or trusted module:Class.")
+    mode.add_argument("--list", action="store_true", help="List registered policies and exit.")
     mode.add_argument("--debug", action="store_true", help="Start interactive policy editing.")
     parser.add_argument("--debug_start", help="Initial policy name, or 0 for live generation.")
     parser.add_argument("--max_steps", type=int, default=200)
@@ -16,7 +18,8 @@ def parse_args(all_heuristics):
     parser.add_argument("--soft", action="store_true", help="Use soft contacts.")
     parser.add_argument("--no_physics_obs", action="store_true", help="Zero the extra contact fields.")
     parser.add_argument("--no_video", action="store_true")
-    args = parser.parse_args()
+    add_task_args(parser)
+    args = parser.parse_args(argv)
     if args.seed < 0 or args.max_steps <= 0:
         parser.error("seed must be nonnegative and max_steps must be positive")
     if args.debug and not args.debug_start:
@@ -24,16 +27,32 @@ def parse_args(all_heuristics):
     return args
 
 
-def main():
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        task = read_task(args)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    with task_scope(task):
+        _run(args)
+
+
+def _run(args):
     registry = build_registry()
-    args = parse_args(sorted(registry))
+    if args.list:
+        for name in sorted(registry):
+            print(name)
+        return
     if args.debug:
         from debug.cli import run_debug_loop
 
         run_debug_loop(args, registry, BUILTINS)
         return
 
-    policy = registry[args.heuristic]()
+    try:
+        policy = resolve_policy(args.heuristic, registry)()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     print(format_run_banner(policy.name, args.seed, args.max_steps, args.soft,
                             args.no_physics_obs, args.no_video))
     util = run_episode(

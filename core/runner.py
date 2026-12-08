@@ -5,6 +5,8 @@ from typing import Optional
 
 from core.context import TERMINATION_REASONS, collect_run_context
 from env import BoxPlanningEnvWrapper, compute_utilization_volume
+from envs.mixed_env import MixedBoxPlanningEnvWrapper
+from heuristics.feasibility import NoFeasiblePlacement
 
 
 @dataclass(frozen=True)
@@ -20,40 +22,65 @@ class EpisodeResult:
     error: Optional[str] = None
     policy_sha256: Optional[str] = None
     video: Optional[str] = None
+    removals: int = 0
 
     @property
     def scored(self):
         return (self.error is None and self.fallback_reason is None
                 and self.requested_policy == self.actual_policy
-                and self.term in {"success", "unstable", "height_oob", "cutoff", "truncated"})
+                and self.term in {"success", "unstable", "height_oob", "cutoff", "truncated", "no_placement"})
+
+
+def make_env(heuristic, physics_mode, expose_physics_obs, path=None):
+    options = dict(save_video_path=path, physics_mode=physics_mode,
+                   expose_physics_obs=expose_physics_obs)
+    if getattr(heuristic, "mixed", False):
+        return MixedBoxPlanningEnvWrapper(
+            allow_removal=getattr(heuristic, "allow_removal", True), **options)
+    return BoxPlanningEnvWrapper(**options)
 
 
 def run_episode_once(
     heuristic, max_steps: int, seed: int, save_video: bool = False,
     physics_mode: str = "rigid", expose_physics_obs: bool = True, video_dir: str = "video",
+    *, environment=None, verbose=False,
 ) -> EpisodeResult:
+    """A supplied headless environment is reset here and closed by its owner."""
     if max_steps <= 0 or seed < 0:
         raise ValueError("max_steps must be positive and seed must be nonnegative")
     path = None
     if save_video:
+        if environment is not None:
+            raise ValueError("Video requires a fresh episode environment")
         path = str(Path(video_dir) / f"{heuristic.name}__{physics_mode}__seed{seed}.mp4")
-    env = BoxPlanningEnvWrapper(
-        save_video_path=path, physics_mode=physics_mode, expose_physics_obs=expose_physics_obs,
-    )
+    env = environment if environment is not None else make_env(
+        heuristic, physics_mode, expose_physics_obs, path)
     try:
         obs, _ = env.reset(seed=seed)
+        if hasattr(env, "env"):
+            env.env.verbose = verbose
+            env.env.record_transitions = False
         if hasattr(heuristic, "prepare"):
             heuristic.prepare(collect_run_context(env, seed=seed, max_steps=max_steps))
         if hasattr(heuristic, "reset"):
             heuristic.reset()
 
         term = "cutoff"
+        error = None
         for step in range(1, max_steps + 1):
-            obs, _, terminated, truncated, info = env.step(heuristic(obs))
+            try:
+                action = heuristic(obs)
+            except NoFeasiblePlacement:
+                term = "no_placement"
+                step -= 1
+                break
+            obs, _, terminated, truncated, info = env.step(action)
             reason = info.get("termination_reason")
             # An invalid slot leaves the state unchanged, so retrying can loop forever.
             if terminated or reason in (4, "invalid_slot", "invalid_action"):
                 term = TERMINATION_REASONS.get(reason, str(reason) if reason is not None else "unknown")
+                if term == "invalid_action":
+                    error = info.get("error", "Invalid action")
                 break
             if truncated:
                 term = "truncated"
@@ -67,10 +94,12 @@ def run_episode_once(
             util=metrics["util"], n_boxes=len(env.env.boxes_on_pallet_id),
             steps=step, term=term, fallback_reason=getattr(heuristic, "fallback_reason", None),
             policy_sha256=getattr(heuristic, "policy_sha256", None),
-            video=getattr(env.env, "video_path", None),
+            video=getattr(env.env, "video_path", None), error=error,
+            removals=getattr(env, "removals", 0),
         )
     finally:
-        env.close()
+        if environment is None:
+            env.close()
 
 
 def run_episode(heuristic, max_steps=200, seed=0, save_video=True, soft=False,
@@ -78,11 +107,13 @@ def run_episode(heuristic, max_steps=200, seed=0, save_video=True, soft=False,
     """Keep the scalar return value used by the interactive debug loop."""
     result = run_episode_once(
         heuristic, max_steps, seed, save_video, "soft" if soft else "rigid",
-        expose_physics_obs, video_dir,
+        expose_physics_obs, video_dir, verbose=True,
     )
     print(f"[Episode] requested={result.requested_policy} actual={result.actual_policy} "
           f"term={result.term} steps={result.steps} n_boxes={result.n_boxes} "
-          f"fallback={result.fallback_reason or 'none'}")
+          f"removals={result.removals} fallback={result.fallback_reason or 'none'}")
+    if result.error:
+        raise ValueError(result.error)
     return result.util
 
 

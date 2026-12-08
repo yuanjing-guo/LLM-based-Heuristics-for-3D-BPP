@@ -1,0 +1,173 @@
+"""Cross-branch integration tests for simulation, batch replay and optional generation."""
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import evaluate
+from core.context import collect_run_context, read_task, task_scope
+from core.registry import build_registry, resolve_policy
+from debug import storage
+from envs.mixed_env import MixedBoxPlanningEnvWrapper
+from envs.scheduler import CandidateScheduler
+from helpers.task_config import TaskConfig
+from heuristics.first_fit import FirstFit
+from heuristics.llm_archives.worked1 import Worked1, Worked1PlaceOnly
+from heuristics.llm_based import llm_based_function, llm_interface
+from heuristics.llm_entry import MixedLLMHeuristic
+from train_lora import encode_example
+
+
+def test_cooldown_does_not_replace_visible_candidates():
+    queue = CandidateScheduler(cooldown=2)
+    arrivals = [10, 11, 12, 13]
+    queue.advance(arrivals, 2, removed=20)
+    assert arrivals == [10, 11, 12, 13]
+    arrivals.pop(0)
+    queue.advance(arrivals, 2)
+    assert arrivals == [11, 12, 13]
+    arrivals.pop(0)
+    queue.advance(arrivals, 2)
+    assert arrivals == [12, 20, 13]
+    queue.advance(arrivals, 2, removed=30)
+    arrivals.clear()
+    queue.advance(arrivals, 2)
+    assert arrivals == [30] and not queue.pending
+
+
+def test_task_overrides_and_external_policy(tmp_path):
+    base = TaskConfig.box.type_dict
+    config = tmp_path / "task.json"
+    config.write_text('{"buffer_size":5,"boxes":[{"type":2,"count":3}]}')
+    args = SimpleNamespace(task=config, buffer_size=None)
+    with task_scope(read_task(args)):
+        assert FirstFit().N == 5
+        assert TaskConfig.box.n_type == 1
+        assert TaskConfig.box.type_dict[1]["count"] == 3
+        assert TaskConfig.box.type_dict[1]["size"] == base[2]["size"]
+    assert TaskConfig.box.type_dict is base
+    assert resolve_policy("heuristics.first_fit:FirstFit", {}) is FirstFit
+    config.write_text('{"boxes":[{"type":1,"count":-1}]}')
+    with pytest.raises(ValueError):
+        read_task(args)
+
+
+def test_removal_indices_occlusion_identity_and_reset():
+    with task_scope({"buffer_size": 1, "boxes": [{"type": 1, "count": 5}]}):
+        env = MixedBoxPlanningEnvWrapper(cooldown=1)
+        try:
+            obs, _ = env.reset(seed=17)
+            assert env.observation_space.contains(obs)
+            assert "allow_removal" in collect_run_context(env)["action_schema"]
+            for x in (0, 0, 10):
+                obs, _, done, _, info = env.step((0, 0, 0, x, 0))
+                assert not done, info["termination_reason"]
+                assert env.observation_space.contains(obs)
+            assert obs["removable_mask"].tolist() == [0, 1, 1, 0, 0]
+            before = list(env.env.boxes_on_pallet_id)
+            before_density = obs["pallet_obs_density"].copy()
+            for action in [(1, 0, 0, 0, 0), (1, 3, 0, 0, 0), (1, 2, 1, 0, 0),
+                           (0, 1, 0, 0, 0), (1.0, 1, 0, 0, 0), (2, 0, 0, 0, 0)]:
+                assert env.step(action)[-1]["termination_reason"] == "invalid_action"
+                assert env.env.boxes_on_pallet_id == before
+                np.testing.assert_array_equal(env.env.obs["pallet_obs_density"], before_density)
+            action = np.array([1, 1, 0, 0, 0], np.int32)
+            assert env.action_space.contains(action)
+            obs, _, done, _, info = env.step(action)
+            assert not done and info["removed_box_id"] == before[1]
+            assert list(obs["pallet_ids"][:2]) == [before[0], before[2]]
+            assert obs["removable_mask"][0] and env.removals == 1
+            assert not obs["pallet_obs_density"][:6, :6, 6:].any()
+            assert not obs["pallet_obs_softness"][:6, :6, 6:].any()
+            assert obs["front_ids"][0] != before[1]
+            obs, *_ = env.step([0, 0, 0, 0, 10])
+            assert obs["front_ids"][0] == before[1]
+            obs, _ = env.reset(seed=17)
+            assert not obs["pallet_count"] and not env.removals and not env.scheduler.pending
+        finally:
+            env.close()
+
+
+def test_policy_state_and_paired_decision():
+    obs = dict(pallet_obs_density=np.zeros((25, 25, 20)), pallet_obs_softness=np.zeros((25, 25, 20)),
+               buffer=np.array([3, 3, 3, 0.5]), buffer_physics=np.array([0.2, 1.0]),
+               front_ids=np.array([0]), pallet_ids=np.array([8]), removable_mask=np.array([1]),
+               pallet_count=1, pallet_footprints=np.array([[0, 0, 0, 6, 6, 6]]))
+    obs["pallet_obs_density"][:6, :6, :6] = 0.5
+    obs["pallet_obs_softness"][:6, :6, :6] = 1.8
+    enabled, disabled = Worked1(), Worked1PlaceOnly()
+    assert enabled(obs).tolist() == [1, 0, 0, 0, 0]
+    assert disabled(obs)[0] == 0
+    assert enabled.rehandled == {8} and not Worked1().rehandled
+    enabled.reset()
+    assert not enabled.rehandled and enabled.pending is None
+    assert build_registry()["worked1_off"] is Worked1PlaceOnly
+
+
+def test_resume_preserves_pairs_and_rejects_mismatch(tmp_path):
+    args = ["--heuristics", "worked1_off,worked1", "--rounds", "2", "--seed", "42",
+            "--soft", "--max_steps", "3", "--report_dir", str(tmp_path)]
+    evaluate.main(args)
+    path = next(tmp_path.glob("*.jsonl"))
+    reference = path.read_text().splitlines(keepends=True)
+    assert len(reference) == 4
+    path.write_text("".join(reference[:2]) + '{"partial":')
+    evaluate.main(args + ["--workers", "2", "--resume", str(path)])
+    assert path.read_text().splitlines(keepends=True) == reference
+    with pytest.raises(SystemExit, match="mismatch"):
+        evaluate.main(args + ["--buffer_size", "5", "--resume", str(path)])
+    assert path.read_text().splitlines(keepends=True) == reference
+
+
+def test_local_generation_archive_and_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLM_API_URL", "http://localhost:11434/api/generate")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    code = ("def llm_policy(heur, obs):\n"
+            "    heur.state['n'] = heur.state.get('n', 0) + 1\n"
+            "    return (0, 0, 0, 0, heur.state['n'])")
+    prompts = []
+
+    def respond(url, key, model, prompt):
+        prompts.append(prompt)
+        return code
+
+    monkeypatch.setattr(llm_based_function, "call_llm", respond)
+    policy = MixedLLMHeuristic()
+    policy.prepare(dict(physics_mode="soft", expose_physics_obs=True, X=25, Y=25, H=20,
+                        n_properties=4, obs_schema={}, action_schema={"allow_removal": True, "cooldown": 5}))
+    assert "REMOVE" in prompts[0] and policy({}).tolist() == [0, 0, 0, 0, 1]
+    monkeypatch.setattr(storage, "archive_dir", lambda: str(tmp_path))
+    path = storage.write_archive("sample", policy.get_current_code(), {"mixed": True})
+    spec = importlib.util.spec_from_file_location("sample", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    saved = module.ArchivedHeuristic()
+    assert saved.mixed and saved({})[-1] == 1 and saved({})[-1] == 2
+    saved.reset()
+    assert saved({})[-1] == 1
+
+
+def test_ollama_does_not_forward_cloud_credentials(monkeypatch):
+    from io import BytesIO
+
+    def request(req, timeout):
+        assert not req.has_header("Authorization")
+        assert json.loads(req.data)["stream"] is False
+        return BytesIO(b'{"response":"ok"}')
+
+    monkeypatch.setattr(llm_interface, "urlopen", request)
+    assert llm_interface.call_llm("http://localhost:11434/api/generate", "cloud-key", "q", "test") == "ok"
+
+
+def test_lora_sample_masking():
+    tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **k: [5, 6],
+                                encode=lambda *a, **k: [7], eos_token_id=8)
+    rows = Path("data/lora_sft/train.jsonl").read_text().splitlines()
+    assert rows
+    for line in rows:
+        row = json.loads(line)
+        llm_based_function._extract_code(row["output"])
+        assert encode_example(tokenizer, row)["labels"] == [-100, -100, 7, 8]

@@ -1,5 +1,11 @@
 """Describe the current episode directly from the initialized simulator."""
+import json
+import math
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Optional
+
+from helpers.task_config import TaskConfig
 
 
 TERMINATION_REASONS = {
@@ -11,7 +17,7 @@ def collect_run_context(env_wrapper, *, seed: Optional[int] = None,
                         max_steps: Optional[int] = None) -> dict:
     env = env_wrapper.env
     x, y = map(int, env.pallet_size_discrete[:2])
-    return {
+    context = {
         "seed": seed,
         "max_steps": max_steps,
         "physics_mode": env.physics_mode,
@@ -37,3 +43,76 @@ def collect_run_context(env_wrapper, *, seed: Optional[int] = None,
             for key, value in env.obs.items()
         },
     }
+    if hasattr(env_wrapper, "allow_removal"):
+        context["action_schema"] = {
+            "return_tuple": "(op, index, rot_id, x, y)",
+            "allow_removal": env_wrapper.allow_removal,
+            "cooldown": env_wrapper.cooldown,
+        }
+    return context
+
+
+def add_task_args(parser):
+    parser.add_argument("--buffer_size", type=int, help="Visible candidates (1 online, 5 semi-online).")
+    parser.add_argument("--task", type=Path, help=(
+        'JSON overrides, e.g. {"buffer_size":5,"boxes":[{"type":1,"count":20},'
+        '{"type":2,"size":[0.04,0.03,0.03]}]}. Sizes are half-extents in metres. '
+        'Each listed type inherits its material and other unspecified properties.'))
+
+
+def _positive(value, field, integer=False):
+    if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+            or (integer and type(value) is not int)):
+        raise ValueError(f"Invalid {field}: {value!r}")
+    return value
+
+
+def read_task(args):
+    config = json.loads(args.task.read_text(encoding="utf-8")) if args.task else {}
+    if not isinstance(config, dict) or set(config) - {"buffer_size", "boxes"}:
+        raise ValueError("A task may define buffer_size and boxes")
+    if args.buffer_size is not None:
+        config["buffer_size"] = args.buffer_size
+    _positive(config.get("buffer_size", TaskConfig.buffer_size), "buffer_size", True)
+    if "boxes" in config:
+        if not isinstance(config["boxes"], list) or not config["boxes"]:
+            raise ValueError("boxes must be a nonempty list")
+        for box in config["boxes"]:
+            if (not isinstance(box, dict) or type(box.get("type")) is not int
+                    or box["type"] not in TaskConfig.box.type_dict
+                    or set(box) - {"type", "count", "density", "softness", "size", "friction"}):
+                raise ValueError(f"Invalid box type or fields: {box!r}")
+            for key, value in box.items():
+                if key in ("size", "friction"):
+                    if not isinstance(value, list) or len(value) != 3:
+                        raise ValueError(f"{key} requires three numbers")
+                    for v in value:
+                        _positive(v, key)
+                        if key == "size" and not math.isclose(2 * v / TaskConfig.bin_size,
+                                                              round(2 * v / TaskConfig.bin_size)):
+                            raise ValueError("Full box dimensions must be whole grid cells")
+                else:
+                    _positive(value, key, key in ("type", "count"))
+    return config
+
+
+@contextmanager
+def task_scope(config):
+    """Scope the legacy class-based configuration to a single experiment per process."""
+    base = TaskConfig.box.type_dict
+    old_buffer = TaskConfig.buffer_size
+    try:
+        TaskConfig.buffer_size = config.get("buffer_size", old_buffer)
+        if "boxes" in config:
+            types = {}
+            for i, box in enumerate(config["boxes"], 1):
+                overrides = {k: tuple(v) if isinstance(v, list) else v
+                             for k, v in box.items() if k != "type"}
+                types[i] = {**base[box["type"]], **overrides}
+            TaskConfig.box.type_dict = types
+            TaskConfig.box.n_type = len(types)
+        yield
+    finally:
+        TaskConfig.buffer_size = old_buffer
+        TaskConfig.box.type_dict = base
+        TaskConfig.box.n_type = len(base)

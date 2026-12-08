@@ -14,14 +14,14 @@ from heuristics.floor_building import FloorBuilding
 from heuristics.floor_building_buffer import FloorBuildingBuffer
 from heuristics.floor_building_buffer_rule_physics import FloorBuildingBufferRulePhysics
 from heuristics.largest_volume_lowest_z import LargestVolumeLowestZ
-from heuristics.llm_entry import LLMBasedHeuristic
+from heuristics.llm_entry import LLMBasedHeuristic, MixedLLMHeuristic
 
 Registry = Dict[str, Type[BaseHeuristic]]
 BASELINES = (
     FirstFit, BestFit, CornerPoint, ExtremePoint, EmptyMaximalSpace, FloorBuilding,
     FloorBuildingBuffer, FloorBuildingBufferRulePhysics, LargestVolumeLowestZ,
 )
-BUILTINS = {cls.name: cls for cls in (*BASELINES, LLMBasedHeuristic)}
+BUILTINS = {cls.name: cls for cls in (*BASELINES, LLMBasedHeuristic, MixedLLMHeuristic)}
 # Keep the original CLI spellings out of benchmark sweeps.
 ALIASES = {"expert_guidance2": "expert_guidance_2", "expert_guidance3": "expert_guidance_3"}
 ARCHIVE_SUITES = {
@@ -66,3 +66,19 @@ def build_registry(handcrafted: Registry = BUILTINS, include_archives: bool = Tr
             if name in registry:
                 registry[alias] = registry[name]
     return registry
+
+
+def resolve_policy(spec, registry):
+    """Accept an installed or project-local module:Class without editing the registry."""
+    if spec in registry:
+        return registry[spec]
+    if ":" not in spec:
+        raise ValueError(f"Unknown heuristic {spec!r}. Available: {sorted(registry)} or module:Class")
+    module, _, name = spec.partition(":")
+    try:
+        cls = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"Cannot import policy {spec!r}: {exc}") from exc
+    if not inspect.isclass(cls) or not issubclass(cls, BaseHeuristic) or cls.name == BaseHeuristic.name:
+        raise ValueError(f"{spec} must be a named BaseHeuristic subclass")
+    return cls

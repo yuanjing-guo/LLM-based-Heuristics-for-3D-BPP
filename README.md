@@ -1,83 +1,195 @@
-# Human feedback for online 3D bin packing
+## 1. Environment Setup
 
-How does a packing heuristic change when a person asks an LLM to fill gaps or
-keep the top surface flat? This project compares saved Python policies and
-handcrafted baselines on the same sequences of boxes. MuJoCo checks stability
-after each placement.
+### 1.1 Create Conda Environment
 
-[Archived rollout](video_demo/llm_demo__rigid__seed0__2026-01-27_23-12-39.mp4) ·
-[Policy archive](heuristics/llm_archives) · [Evaluation reports](report) ·
-[Simulation](env.py)
-
-## What changed with feedback?
-
-The archived policies progress from [first feasible placement](heuristics/llm_archives/before_training.py)
-to [low layers and footprint coverage](heuristics/llm_archives/expert_guidance.py),
-[gap reduction](heuristics/llm_archives/expert_guidance_2.py) and
-[surface smoothing](heuristics/llm_archives/expert_guidance_3.py).
-Each row shows mean occupied volume over five paired arrival orders in an earlier rigid-contact experiment.
-
-| Report | Initial | Low layers | Gap reduction | Smoothing |
-| --- | ---: | ---: | ---: | ---: |
-| [Data 1](report/DATA1-LLM-RIGIDeval__2026-02-09_18-02-13.txt) | 57.05% | 74.84% | 74.95% | 65.93% |
-| [Data 2](report/DATA2-LLM-RIGIDeval__2026-02-09_18-05-22.txt) | 60.40% | 66.55% | 64.41% | 59.67% |
-| [Data 3](report/DATA3-LLM-RIGIDeval__2026-02-09_17-06-47.txt) | 60.01% | 73.06% | 73.89% | 59.96% |
-
-The smoothing revision scored below the preceding revision on all three sets.
-On Data 3, it became unstable after 11 boxes on one seed and placed 50–56 on
-the other four. These exploratory runs predate seeded initial poses. They
-measure variation across arrival orders for fixed policies, with no estimate
-of variation across independent LLM generations. See the [historical box configurations](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/blob/c0dca80875c3211e635a2ff085943835be8e388d/README.md#9-experimental-setup).
-
-## Run offline
-
-Use Python 3.10 in a clean environment from the repository root. On headless
-Linux, install `libgl1` and set `MUJOCO_GL=glx` for runs without video.
-
-```bash
-python -m pip install numpy==1.24.3 scipy==1.10.1 numba==0.58.1 gymnasium==0.29.1 \
-  imageio==2.34.1 robosuite==1.4.1 mujoco==3.1.4 opencv-python==4.9.0.80 pytest==8.3.5
-python run.py --heuristic first_fit --seed 17 --no_video
-python evaluate.py --heuristics first_fit,empty_maximal_space,before_training,expert_guidance --seeds 17 42 91
-python evaluate.py --heuristics all --rounds 5 --soft
-python -m pytest -q tests
+```
+conda env create -f environment.yaml
+conda activate palletization
 ```
 
-- `--seeds` replays arrival orders and initial box poses under the [current configuration](helpers/task_config.py). Use `--rounds` to sample new seeds.
-- `all` runs nine handcrafted baselines and the [mode-specific archive list](core/registry.py). Live generation and scratch policies require explicit selection.
-- `--soft` changes contact parameters on rigid boxes. `--no_physics_obs` zeros the extra softness and friction fields. Density remains observable.
-- For video, install `imageio-ffmpeg` and configure offscreen rendering. Omit `--no_video` for one run or use `--save_video` in a batch.
+### 1.2 Test
 
-## Evaluation protocol
+Run:
+```
+python run.py --heuristic floor_building
+```
+If the simulation starts and a video is generated under video/, the environment setup is correct.
 
-The default task has a 25 × 25 × 20 grid at 1 cm resolution and one visible
-box. The policy chooses a buffer slot, one of six axis permutations and an
-XY origin. The environment places the box directly at the highest occupied
-level under its footprint. Robot grasping and motion planning are outside
-this simulation.
+## 2. Quick Start
+### 2.1 Single Episode
+Run a single episode with a selected heuristic:
 
-A placement is committed if all placed box centers stay within 1 cm of their
-targets for 40 simulation steps. Utilization is the number of committed
-occupied voxels divided by the full grid volume. A failed placement adds no
-volume. Step limits use the last committed state.
-
-Each batch writes a text summary and one JSONL record per episode under
-`report/`. Check `scored`, `term`, `actual_policy` and `fallback_reason` before
-comparing means. Instability, height overflow and step limits are scored
-outcomes. Errors, invalid slots and fallbacks remain in the records and cause
-a nonzero exit. Summary variance uses the population denominator.
-
-## Optional live revision
-
-Set `LLM_API_KEY` for a trusted chat-completions provider. The default is
-DeepSeek. Override `LLM_API_URL` and `LLM_MODEL` together for another provider.
-Generated Python runs in the current process without sandboxing.
-
-```bash
-python run.py --debug --debug_start 0 --seed 17 --no_video
+```
+python run.py --heuristic floor_building
 ```
 
-Use `eval` to generate and evaluate the initial policy, `gen <feedback>` to
-revise it, then `eval` and `save <name>` to compare and archive the revision.
-A batch with `--heuristics llm_based` reuses one generation across all seeds.
-To replay the same code in a later batch, evaluate the saved archive by name.
+During execution:  
+The heuristic generates an action at each step  
+The environment executes the action exactly  
+Physics simulation determines stability  
+Step-wise logs are printed to the terminal  
+A rollout video is saved automatically
+### 2.2Evaluation Mode
+Create a folder named 'report' first, then run evaluate.py, this script will automaticlly generate a .txt evaluation report, named like 'eval__timestamp.txt'
+
+Usage:  
+Register a heuristic first, then do:  
+Run all heuristics for 10 rounds (max_steps=200 per round):
+```
+python3 evaluate.py --heuristics all --rounds 5 --max_steps 200
+```
+Run only two heuristics:
+```
+```  
+Save videos for each round (this will be much slower and produce large files):
+
+```
+python3 evaluate.py --heuristics all --rounds 5 --save_video
+```
+### 2.3 buffer and physics-awareness
+now the simulation env supports buffer and physics functions. Demo heuristics are 'floor_building_buffer_rule_physics' and 'floor_building_buffer'  
+you can explicitly specify the mode by:
+```
+python3 run.py --heuristic floor_building_buffer_rule_physics --soft
+```
+
+## 3. Project Structure
+```
+.
+├── assets
+├── environment.yaml
+├── env.py
+├── evaluate.py
+├── helpers
+│   ├── box_init_pose.npy
+│   ├── controller.json
+│   ├── material.py
+│   └── task_config.py
+├── heuristics
+│   ├── base.py
+│   ├── feasibility.py
+│   ├── floor_building.py
+│   ├── __init__.py
+│   ├── largest_volume_lowest_z.py
+│   ├── llm_based.py
+│   └── __pycache__
+│       ├── base.cpython-38.pyc
+│       ├── feasibility.cpython-38.pyc
+│       ├── floor_building.cpython-38.pyc
+│       ├── handcrafted.cpython-38.pyc
+│       ├── largest_volume_lowest_z.cpython-38.pyc
+│       └── random_baseline.cpython-38.pyc
+├── README.md
+├── results
+├── run.py
+├── slides
+│   └── Team_Report1.pptx
+└── video
+```
+
+## 4. File and Folder Description
+env.py:  
+Core palletization environment.  
+Executes actions exactly as provided by heuristics
+
+run.py:  
+Main entry point for running experiments.  
+Most users only need to run this file.
+
+heuristics/  
+All heuristic planners are implemented here.    
+
+To add a new heuristic:  
+Create a new file in this folder  
+Implement the heuristic class  
+Register it in run.py
+
+helpers/  
+Task and simulation configuration files.
+
+video/  
+Saved rollout videos. Ignored by git (not committed)
+
+assets/  
+Psuedo codes and papers related.
+
+## 5. Development Notes
+Do not commit:  
+video/  
+logs/  
+large binary files  
+New heuristics should be added under heuristics/  
+No changes to env.py are required when adding heuristics  
+All heuristics must follow the same action interface
+
+## 6. Common Issues
+
+EGL / OpenGL errors  
+Ensure GPU drivers are installed  
+Use offscreen rendering
+
+## 7. Notes
+This repository is intended as a shared experimental platform.  
+Please keep changes modular and avoid breaking existing heuristics.  
+Built and tested on Ubuntu 22.04
+
+DEMO
+```
+uvicorn demo.web.app:app   --reload   --reload-exclude demo/_llm_demo_generated.py   --host 127.0.0.1 --port 8000
+```
+TEST
+```
+python run.py --debug --debug_start 0 --seed 0
+```
+SOFT TEST
+```
+python run.py --debug --debug_start 0 --seed 0 --soft
+```
+
+## 8. Experiment
+
+'''
+hand-crafted heuristics:  
+first_fit  
+best_fit  
+corner_point  
+extreme_point  
+floor_building  
+empty_maximal_spaces     #all these heuristics have taken buffer into consideration.
+
+llm_based heuristics: 
+rigid:   
+experiment-1: before_training and worker_guidance (very simple)  
+experiment-2: worker_guidance and expert_guidance  
+experiment-3: before_training -- expert_guidance -- expert_guidance_2 -- expert_guidance_3（There is an obvious trend of util that improves after first or second feedback but falls with the increasing iteration)    
+
+soft:    
+experiment-4: compare before_training_soft and worker_guidance_specific_soft and worker_guidance_simple_soft
+
+unpacking:  
+debug/llm-unpacking-fix 
+
+## 9. Experimental Setup
+Data 1:   
+type_dict = {
+            1: {"size":(0.03, 0.03, 0.03), "friction":(1.0, 0.005, 0.0001), "density":500, "softness": 0.9, "count": 10, "material":lightwood},
+            2: {"size":(0.04, 0.03, 0.03), "friction":(1.0, 0.005, 0.0001), "density":500, "softness": 0.2, "count": 10, "material":lightwood},
+            3: {"size":(0.04, 0.04, 0.03), "friction":(1.0, 0.005, 0.0001), "density":5000, "softness": 0.2, "count": 10, "material":darkwood},
+            4: {"size":(0.04, 0.04, 0.04), "friction":(1.0, 0.005, 0.0001), "density":5000, "softness": 0.9, "count": 10, "material":darkwood},
+        }    
+
+Data 2:   
+type_dict = {
+            1: {"size":(0.03, 0.03, 0.03), "friction":(1.0, 0.005, 0.0001), "density":500, "softness": 0.9, "count": 10, "material":lightwood},
+            2: {"size":(0.035, 0.03, 0.03), "friction":(1.0, 0.005, 0.0001), "density":500, "softness": 0.2, "count": 10, "material":lightwood},
+            3: {"size":(0.035, 0.035, 0.03), "friction":(1.0, 0.005, 0.0001), "density":5000, "softness": 0.2, "count": 10, "material":darkwood},
+            4: {"size":(0.035, 0.035, 0.035), "friction":(1.0, 0.005, 0.0001), "density":5000, "softness": 0.9, "count": 10, "material":darkwood},
+        }
+
+Data 3:   
+type_dict = {
+            1: {"size":(0.03, 0.03, 0.03), "friction":(1.0, 0.005, 0.0001), "density":500, "softness": 0.9, "count": 10, "material":lightwood},
+            2: {"size":(0.025, 0.03, 0.03), "friction":(1.0, 0.005, 0.0001), "density":500, "softness": 0.2, "count": 20, "material":lightwood},
+            3: {"size":(0.025, 0.025, 0.03), "friction":(1.0, 0.005, 0.0001), "density":5000, "softness": 0.2, "count": 20, "material":darkwood},
+            4: {"size":(0.025, 0.025, 0.025), "friction":(1.0, 0.005, 0.0001), "density":5000, "softness": 0.9, "count": 10, "material":darkwood},
+        }

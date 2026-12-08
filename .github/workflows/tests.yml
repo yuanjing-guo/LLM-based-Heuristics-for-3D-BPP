@@ -21,12 +21,20 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libgl1
-          python -m pip install pytest==8.3.5 numpy==1.24.3 scipy==1.10.1 numba==0.58.1 \
-            gymnasium==0.29.1 imageio==2.34.1 robosuite==1.4.1 mujoco==3.1.4 \
-            opencv-python==4.9.0.80
+          python -m pip install pytest==8.3.5 -r requirements.txt
       - name: Run evaluation and simulation tests
         run: python -m pytest -q tests
       - name: Compare an archived policy with a handcrafted baseline
         run: |
           python evaluate.py --heuristics first_fit,before_training --seeds 17 --report_dir "$RUNNER_TEMP/packing"
           cat "$RUNNER_TEMP"/packing/*.jsonl
+      - name: Verify the release entry points and paired rollouts
+        run: |
+          python run.py --list
+          python run.py --heuristic worked1 --soft --seed 17 --no_video --max_steps 8
+          python train_lora.py --help
+          python merge_lora.py --help
+          python evaluate.py --heuristics worked1_off,worked1 --soft --rounds 7 --seed 42 \
+            --workers 2 --report_dir "$RUNNER_TEMP/mixed"
+          cat "$RUNNER_TEMP"/mixed/*.txt
+          cat "$RUNNER_TEMP"/mixed/*.jsonl

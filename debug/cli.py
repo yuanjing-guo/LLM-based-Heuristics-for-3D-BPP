@@ -108,7 +108,7 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
                 print("Usage: gen <feedback>")
                 continue
             heuristic.regenerate(rest)
-            print("[Debug] regenerated.")
+            print("[Debug] revision requested.")
             continue
 
         if cmd == "save":
@@ -116,6 +116,9 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
                 print("Usage: save <name>")
                 continue
 
+            if rest in registry:
+                print("[Save] A policy already uses that name.")
+                continue
             # Need LLM code to save
             code = None
             if hasattr(heuristic, "get_current_code"):
@@ -128,6 +131,7 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
                 continue
 
             meta = {
+                "mixed": getattr(heuristic, "mixed", False),
                 "seed": args.seed,
                 "max_steps": args.max_steps,
                 "physics_mode": "soft" if args.soft else "rigid",

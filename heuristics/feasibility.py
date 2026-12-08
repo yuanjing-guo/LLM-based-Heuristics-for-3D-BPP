@@ -2,6 +2,27 @@
 import numpy as np
 
 
+class NoFeasiblePlacement(Exception):
+    """The policy exhausted its legal candidates for the current observation."""
+
+
+class RemovalFeasibilityChecker:
+    """A vertical lift must clear every voxel above the entire box."""
+
+    @staticmethod
+    def is_top_removable(density, footprint):
+        x, y, z, dx, dy, dz = map(int, footprint)
+        width, depth, height = density.shape
+        if (min(x, y, z) < 0 or min(dx, dy, dz) <= 0 or x + dx > width
+                or y + dy > depth or z + dz > height):
+            return False
+        return not np.any(density[x:x + dx, y:y + dy, z + dz:] > 0)
+
+    @classmethod
+    def compute_removable_mask(cls, density, footprints):
+        return np.array([cls.is_top_removable(density, fp) for fp in footprints], dtype=np.int8)
+
+
 class FeasibilityChecker:
     """
     Centralized hard-constraint checker for placements.
