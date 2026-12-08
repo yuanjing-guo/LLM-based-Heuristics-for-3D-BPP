@@ -6,6 +6,7 @@ import json
 import multiprocessing as mp
 import random
 import secrets
+from time import perf_counter
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -31,6 +32,7 @@ def parse_args(argv=None):
     group.add_argument("--seeds", type=int, nargs="+", help="Replay explicit seeds in order.")
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--save_video", action="store_true")
+    parser.add_argument("--record_time", action="store_true", help="Record episode wall time excluding model construction.")
     parser.add_argument("--report_dir", type=Path, default=Path("report"))
     parser.add_argument("--soft", action="store_true", help="Use soft contacts.")
     parser.add_argument("--no_physics_obs", action="store_true", help="Zero extra contact fields.")
@@ -138,7 +140,9 @@ class EpisodeWorker:
                 self.resources.callback(env.close)
                 self.envs[key] = env
             env = self.envs[key]
-        return index, evaluate_episode(policy, seed, environment=env, **self.options)
+        start = perf_counter()
+        result = evaluate_episode(policy, seed, environment=env, **self.options)
+        return index, result, perf_counter() - start
 
 
 def _init_worker(task, options):
@@ -235,7 +239,7 @@ def main(argv=None):
 
     options = dict(max_steps=args.max_steps, physics_mode=mode,
                    expose_physics_obs=not args.no_physics_obs, save_video=args.save_video)
-    run_id = experiment_id(classes, args, task, options)
+    run_id = experiment_id(classes, args, task, {**options, "record_time": args.record_time})
     results = {cls.name: Summary() for cls in classes}
     records_path = args.resume or args.report_dir / datetime.now().strftime("eval__%Y-%m-%d_%H-%M-%S-%f.jsonl")
     records_path.parent.mkdir(parents=True, exist_ok=True)
@@ -249,8 +253,10 @@ def main(argv=None):
                 for j, cls in enumerate(classes) if not completed[i * len(classes) + j])
         metadata = {**options, "experiment_id": run_id, "task": task, "root_seed": args.seed}
         total = len(completed)
-        for count, (index, row) in enumerate(rollouts(jobs, args.workers, task, options), sum(completed) + 1):
+        for count, (index, row, seconds) in enumerate(rollouts(jobs, args.workers, task, options), sum(completed) + 1):
             record = {**metadata, **asdict(row), "round": index, "scored": row.scored}
+            if args.record_time:
+                record["episode_seconds"] = round(seconds, 6)
             print(json.dumps(record, allow_nan=False), file=records, flush=True)
             results[row.requested_policy].add(row)
             if count % 100 == 0:
