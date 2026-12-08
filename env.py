@@ -1,33 +1,6 @@
-# env.py
-# Pure-execution palletization environment (robosuite + gymnasium wrapper).
-# - Heuristic outputs FINAL action logits (no mask inside env).
-# - Env decodes logits -> choose box / rot / x / y -> computes z -> teleports box -> sim -> stability check -> state update.
-# - STRICT: if any part of box would exceed pallet boundary -> raise RuntimeError (XY only).
-# - HEIGHT policy (UPDATED): if box would exceed max height -> TERMINATE episode gracefully (no crash), return util in info.
-#
-# Reward (UPDATED):
-#   - Use FINAL VOLUME utilization as terminal reward:
-#       util = V_boxes / V_bin
-#     where V_boxes is occupied voxel count, V_bin = X*Y*H (discrete bin volume).
-#   - Per-step reward = 0, only terminal reward = util (success / unstable / height_oob termination).
-#
-# Logging (UPDATED):
-#   - Each step prints ONLY: placement discrete (x,y,z) and rot_id + chosen buffer slot
-#   - Episode end prints ONCE: util and number of committed (stable) boxes
-#
-# Physics-aware obs (NEW, backward compatible):
-#   - Keep obs["buffer"] unchanged: size(3) + density(1)  (TaskConfig.box.n_properties=4)
-#   - Add obs["buffer_physics"]: per-slot [softness, friction_mu]
-#   - Add obs["pallet_obs_softness"]: voxel field aligned with pallet_obs_density
-#
-# IMPORTANT POLICY (UPDATED):
-#   - TaskConfig no longer decides physics mode.
-#   - ONLY when physics_mode == "soft" we enable soft contact.
-#   - Otherwise (None / "rigid") => rigid mode by default.
-
+"""Execute discrete placements and score committed, stable occupied volume."""
 import copy
 import os
-import random
 import argparse
 from datetime import datetime
 from typing import Dict, Tuple, Optional
@@ -60,7 +33,7 @@ def resolve_video_path(path: Optional[str]) -> Optional[str]:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     base, ext = os.path.splitext(path)
     ext = ext or ".mp4"
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
     return f"{base}__{timestamp}{ext}"
 
 
@@ -210,20 +183,19 @@ class BoxPlanning(SingleArmEnv):
 
         # Step counter for clearer logging
         self.step_counter = 0
+        self.verbose = True
+        self.record_transitions = True
 
         # --- Init box pose source (optional) ---
         self.init_box_pose_path = init_box_pose_path
 
         # --- Controller config ---
-        controller_configs = load_controller_config(custom_fpath="./helpers/controller.json")
+        controller_configs = load_controller_config(custom_fpath=os.path.join(os.path.dirname(__file__), "helpers", "controller.json"))
 
         # --- Video config ---
         self.save_video = save_video_path is not None
         self.writer = None
-        if self.save_video:
-            final_video_path = resolve_video_path(save_video_path)
-            self.writer = imageio.get_writer(final_video_path, fps=control_freq)
-            print(f"[Video] Saving to: {final_video_path}")
+        self.video_path = resolve_video_path(save_video_path)
 
         super().__init__(
             robots=["Panda"],
@@ -236,6 +208,25 @@ class BoxPlanning(SingleArmEnv):
             control_freq=control_freq,
             ignore_done=ignore_done,
         )
+
+        self._initial_state = self.sim.get_state()
+        if self.save_video:
+            try:
+                self.writer = imageio.get_writer(self.video_path, fps=control_freq)
+            except Exception:
+                self.close()
+                raise
+            print(f"[Video] Saving to: {self.video_path}")
+
+    def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            if self.writer is not None:
+                self.writer.close()
+        finally:
+            super().close()
 
     # ---------------------------
     # Model construction
@@ -326,7 +317,17 @@ class BoxPlanning(SingleArmEnv):
                 self.box_obj_list[i].append(box_obj)
                 self.total_box_number += 1
 
+    def _sample_box_position(self, rng, box_obj, type_index):
+        offset = np.array([
+            rng.uniform(-0.7, 0.7),
+            rng.uniform(-0.7, -0.3),
+            rng.uniform(0, 0.2) + (self.n_box_types - 1 - type_index) * 0.05,
+        ], dtype=np.float32)
+        return self.table_offset - box_obj.bottom_offset + offset
+
     def _load_boxes_random_pose(self):
+        # MuJoCo needs initial poses at model compilation, before Gymnasium has a seed.
+        bootstrap = np.random.default_rng(0)
         self.total_box_number = 0
         self.box_obj_list = [[] for _ in range(self.n_box_types)]
 
@@ -336,18 +337,8 @@ class BoxPlanning(SingleArmEnv):
                 box_name = f"{box_type}_{j}"
                 box_obj = self.create_box(box_type, box_name)
 
-                init_x = random.uniform(-0.7, 0.7)
-                init_y = random.uniform(-0.7, -0.3)
-                init_z = random.uniform(0, 0.2) + (self.n_box_types - 1 - i) * 0.05
-
-                box_obj.get_obj().set(
-                    "pos",
-                    array_to_string(
-                        self.table_offset - box_obj.bottom_offset
-                        + np.array([init_x, init_y, init_z], dtype=np.float32)
-                    ),
-                )
-
+                position = self._sample_box_position(bootstrap, box_obj, i)
+                box_obj.get_obj().set("pos", array_to_string(position))
                 self.box_obj_list[i].append(box_obj)
                 self.total_box_number += 1
 
@@ -586,12 +577,20 @@ class BoxPlanning(SingleArmEnv):
     # ---------------------------
 
     def reinit(self, rng: np.random.Generator) -> Dict:
-        # Reset step numbering each episode
         self.step_counter = 0
-        self._reset_boxes_to_init_pose_if_available()
-
-        self.unplaced_box_ids = copy.copy(self.boxes_ids)
+        self.sim.reset()
+        self.sim.set_state(self._initial_state)
+        self.unplaced_box_ids = self.boxes_ids.copy()
+        # Shuffle first to preserve the arrival order for existing episode seeds.
         rng.shuffle(self.unplaced_box_ids)
+        if hasattr(self, "box_init_pose"):
+            self._reset_boxes_to_init_pose_if_available()
+        else:
+            identity = np.array([0., 0., 0., 1.])
+            for i, group in enumerate(self.box_obj_list):
+                for box_obj in group:
+                    self.place_box(box_obj, self._sample_box_position(rng, box_obj, i), identity)
+        self.sim.forward()
 
         X, Y = int(self.pallet_size_discrete[0]), int(self.pallet_size_discrete[1])
 
@@ -622,6 +621,7 @@ class BoxPlanning(SingleArmEnv):
     # ---------------------------
 
     def step(self, action: np.ndarray):
+        log = print if self.verbose else lambda *args: None
         # Increment step id for logging clarity (counts attempted placements)
         self.step_counter += 1
         step_id = self.step_counter
@@ -651,7 +651,8 @@ class BoxPlanning(SingleArmEnv):
         target_quat = quat_xyzw_from_order(rot_id)
         size_after_rotate = box_size[order]
 
-        record_data = self.record_pallet(box_id, rot_id, target_quat, size_after_rotate)
+        record_data = (self.record_pallet(box_id, rot_id, target_quat, size_after_rotate)
+                       if self.record_transitions else None)
 
         # --------- UPDATED: height_oob -> graceful done (no crash) ---------
         try:
@@ -676,15 +677,15 @@ class BoxPlanning(SingleArmEnv):
 
             final_util = float(info.get("util", 0.0))
             n_boxes = int(len(self.boxes_on_pallet_id))
-            print(
+            log(
                 f"[Step {step_id}] slot={int(box_slot)} rot_id={int(rot_id)} "
                 f"place=(x={int(e.x)}, y={int(e.y)}, z={int(e.z)}) "
                 f"softness={box_softness:.2f} weight={box_weight_kg:.3f}kg -> height_oob"
             )
-            print(f"[EpisodeEnd] reason=height_oob util={final_util:.4f} n_boxes={n_boxes}")
+            log(f"[EpisodeEnd] reason=height_oob util={final_util:.4f} n_boxes={n_boxes}")
             return self.obs, reward, done, info
 
-        print(
+        log(
             f"[Step {step_id}] slot={int(box_slot)} rot_id={int(rot_id)} "
             f"place=(x={int(x)}, y={int(y)}, z={int(z)}) "
             f"softness={box_softness:.2f} weight={box_weight_kg:.3f}kg"
@@ -723,7 +724,7 @@ class BoxPlanning(SingleArmEnv):
 
             final_util = float(info.get("util", 0.0))
             n_boxes = int(len(self.boxes_on_pallet_id))
-            print(f"[EpisodeEnd] reason=unstable util={final_util:.4f} n_boxes={n_boxes}")
+            log(f"[EpisodeEnd] reason=unstable util={final_util:.4f} n_boxes={n_boxes}")
 
             return self.obs, reward, done, info
 
@@ -759,10 +760,11 @@ class BoxPlanning(SingleArmEnv):
         info["box_softness"] = float(box_softness)
         info["box_weight_kg"] = float(box_weight_kg)
 
+        info["footprint"] = (x, y, z, dx, dy, dz)
         if term_reason == 3:
             final_util = float(info.get("util", 0.0))
             n_boxes = int(len(self.boxes_on_pallet_id))
-            print(f"[EpisodeEnd] reason=success util={final_util:.4f} n_boxes={n_boxes}")
+            log(f"[EpisodeEnd] reason=success util={final_util:.4f} n_boxes={n_boxes}")
 
         return self.obs, reward, done, info
 
@@ -804,25 +806,25 @@ class BoxPlanningEnvWrapper(gym.Env):
         obs_spaces = {
             "pallet_obs_density": spaces.Box(
                 low=0.0,
-                high=10.0,
+                high=np.inf,
                 shape=(X, Y, H),
                 dtype=np.float32,
             ),
             "buffer": spaces.Box(
                 low=0.0,
-                high=10.0,
+                high=np.inf,
                 shape=(N * self.env.n_properties,),
                 dtype=np.float32,
             ),
             "pallet_obs_softness": spaces.Box(
                 low=0.0,
-                high=10.0,
+                high=np.inf,
                 shape=(X, Y, H),
                 dtype=np.float32,
             ),
             "buffer_physics": spaces.Box(
                 low=0.0,
-                high=10.0,
+                high=np.inf,
                 shape=(N * self.env.n_physics_properties,),
                 dtype=np.float32,
             ),
@@ -838,6 +840,9 @@ class BoxPlanningEnvWrapper(gym.Env):
         super().reset(seed=seed)
         obs = self.env.reinit(rng=self.np_random)
         return obs, {}
+
+    def close(self):
+        self.env.close()
 
     @property
     def pallet_size_discrete(self):

@@ -1,0 +1,8 @@
+# Optional QLoRA environment. Use a separate CUDA-enabled Python 3.10 environment.
+torch==2.4.1
+transformers==4.44.2
+peft==0.12.0
+accelerate==0.34.2
+datasets==2.21.0
+bitsandbytes==0.43.3
+numpy==1.26.4

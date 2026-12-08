@@ -1,43 +1,89 @@
-# core/registry.py
+"""Policy names shared by the single-episode, debug and evaluation entry points."""
 import importlib
 import inspect
 import pkgutil
 from typing import Dict, Type
 
 from heuristics.base import BaseHeuristic
+from heuristics.best_fit import BestFit
+from heuristics.corner_point import CornerPoint
+from heuristics.empty_maximal_spaces import EmptyMaximalSpace
+from heuristics.extreme_point import ExtremePoint
+from heuristics.first_fit import FirstFit
+from heuristics.floor_building import FloorBuilding
+from heuristics.floor_building_buffer import FloorBuildingBuffer
+from heuristics.floor_building_buffer_rule_physics import FloorBuildingBufferRulePhysics
+from heuristics.largest_volume_lowest_z import LargestVolumeLowestZ
+from heuristics.llm_entry import LLMBasedHeuristic, MixedLLMHeuristic
+
+Registry = Dict[str, Type[BaseHeuristic]]
+BASELINES = (
+    FirstFit, BestFit, CornerPoint, ExtremePoint, EmptyMaximalSpace, FloorBuilding,
+    FloorBuildingBuffer, FloorBuildingBufferRulePhysics, LargestVolumeLowestZ,
+)
+BUILTINS = {cls.name: cls for cls in (*BASELINES, LLMBasedHeuristic, MixedLLMHeuristic)}
+# Keep the original CLI spellings out of benchmark sweeps.
+ALIASES = {
+    "expert_guidance2": "expert_guidance_2",
+    "expert_guidance3": "expert_guidance_3",
+    "worked1": "destacking_on",
+}
+ARCHIVE_SUITES = {
+    "rigid": ("before_training", "worker_guidance", "expert_guidance",
+              "expert_guidance_2", "expert_guidance_3"),
+    "soft": ("before_training_soft", "worker_guidance_simple_soft",
+             "worker_guidance_specific_soft", "expert_guidance_soft"),
+}
 
 
-def discover_llm_archives(pkg_name: str = "heuristics.llm_archives") -> Dict[str, Type[BaseHeuristic]]:
-    found: Dict[str, Type[BaseHeuristic]] = {}
+def benchmark_names(physics_mode: str):
+    """Exclude scratch archives and policies that require a live API request."""
+    return [*(cls.name for cls in BASELINES), *ARCHIVE_SUITES[physics_mode],
+            "destacking_off", "destacking_on"]
 
-    try:
-        pkg = importlib.import_module(pkg_name)
-    except ModuleNotFoundError:
-        return found
 
-    for m in pkgutil.iter_modules(pkg.__path__, pkg.__name__ + "."):
-        module = importlib.import_module(m.name)
-
-        for _, obj in vars(module).items():
-            if not inspect.isclass(obj):
+def discover_llm_archives(pkg_name: str = "heuristics.llm_archives") -> Registry:
+    package = importlib.import_module(pkg_name)
+    found = {}
+    for entry in pkgutil.iter_modules(package.__path__, package.__name__ + "."):
+        module = importlib.import_module(entry.name)
+        for obj in vars(module).values():
+            if not (inspect.isclass(obj) and obj.__module__ == module.__name__
+                    and issubclass(obj, BaseHeuristic)):
                 continue
-            if obj is BaseHeuristic:
-                continue
-            if not issubclass(obj, BaseHeuristic):
-                continue
-
-            heur_name = getattr(obj, "name", None)
-            if not heur_name:
-                continue
-
-            found[str(heur_name)] = obj
-
+            name = obj.name
+            if not name or name == BaseHeuristic.name or name in found:
+                raise ValueError(f"Missing or duplicate policy name {name!r} in {entry.name}")
+            found[name] = obj
     return found
 
 
-def build_registry(handcrafted: Dict[str, Type[BaseHeuristic]], include_archives: bool = True) -> Dict[str, Type[BaseHeuristic]]:
-    reg: Dict[str, Type[BaseHeuristic]] = dict(handcrafted)
+def build_registry(handcrafted: Registry = BUILTINS, include_archives: bool = True) -> Registry:
+    registry = dict(handcrafted)
     if include_archives:
         importlib.invalidate_caches()
-        reg.update(discover_llm_archives())
-    return reg
+        archives = discover_llm_archives()
+        collisions = (registry.keys() | ALIASES.keys()) & archives.keys()
+        if collisions:
+            raise ValueError(f"Duplicate policy names: {sorted(collisions)}")
+        registry.update(archives)
+        for alias, name in ALIASES.items():
+            if name in registry:
+                registry[alias] = registry[name]
+    return registry
+
+
+def resolve_policy(spec, registry):
+    """Accept an installed or project-local module:Class without editing the registry."""
+    if spec in registry:
+        return registry[spec]
+    if ":" not in spec:
+        raise ValueError(f"Unknown heuristic {spec!r}. Available: {sorted(registry)} or module:Class")
+    module, _, name = spec.partition(":")
+    try:
+        cls = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"Cannot import policy {spec!r}: {exc}") from exc
+    if not inspect.isclass(cls) or not issubclass(cls, BaseHeuristic) or cls.name == BaseHeuristic.name:
+        raise ValueError(f"{spec} must be a named BaseHeuristic subclass")
+    return cls

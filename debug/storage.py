@@ -2,6 +2,7 @@
 import os
 import json
 import re
+from textwrap import indent
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -43,24 +44,29 @@ def write_archive(name: str, code: str, meta: Optional[Dict] = None, overwrite: 
     if (not overwrite) and os.path.exists(out_path):
         raise FileExistsError(f"Archive '{name}' already exists at {out_path}")
 
-    class_name = "ArchivedHeuristic"
-
+    mixed = bool((meta or {}).get("mixed"))
     template = f"""import numpy as np
 from heuristics.base import BaseHeuristic
 
-{code}
 
-class {class_name}(BaseHeuristic):
+class ArchivedHeuristic(BaseHeuristic):
     name = "{name}"
+    mixed = {mixed}
 
     def __init__(self):
         super().__init__()
+        self.reset()
+
+    def reset(self):
+        self.state = {{}}
+{indent(code, "        ")}
+        self._policy = llm_policy
 
     def __call__(self, obs):
-        box_slot, rot_id, x, y = llm_policy(self, obs)
-        return self.encode_action_logits(box_slot, rot_id, x, y)
+        action = self._policy(self, obs)
+        return np.asarray(action) if self.mixed else self.encode_action_logits(*action)
 """
-    with open(out_path, "w", encoding="utf-8") as f:
+    with open(out_path, "w" if overwrite else "x", encoding="utf-8") as f:
         f.write(template)
 
     # update manifest (best-effort)

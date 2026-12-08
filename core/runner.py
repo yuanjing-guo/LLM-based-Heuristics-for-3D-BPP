@@ -1,86 +1,136 @@
-# core/runner.py
-from typing import Optional, Dict, Any
+"""Shared execution and scoring for CLI, debug sessions and batch evaluation."""
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
 
-from env import BoxPlanningEnvWrapper
+import numpy as np
+
+from core.context import TERMINATION_REASONS, collect_run_context
+from env import BoxPlanningEnvWrapper, compute_utilization_volume
+from envs.mixed_env import MixedBoxPlanningEnvWrapper
+from heuristics.feasibility import NoFeasiblePlacement
 
 
-def run_episode(
-    heuristic,
-    max_steps: int = 200,
-    seed: int = 0,
-    save_video: bool = True,
-    soft: bool = False,
-    expose_physics_obs: bool = True,
-    video_dir: str = "video",
-    run_context_meta: Optional[Dict[str, Any]] = None,   # NEW
-) -> float:
-    physics_mode = "soft" if soft else "rigid"
+@dataclass(frozen=True)
+class EpisodeResult:
+    seed: int
+    requested_policy: str
+    actual_policy: str
+    util: Optional[float]
+    n_boxes: Optional[int]
+    steps: Optional[int]
+    term: str
+    fallback_reason: Optional[str] = None
+    error: Optional[str] = None
+    policy_sha256: Optional[str] = None
+    video: Optional[str] = None
+    removals: int = 0
 
-    video_path: Optional[str] = None
+    @property
+    def scored(self):
+        return (self.error is None and self.fallback_reason is None
+                and self.requested_policy == self.actual_policy
+                and self.term in {"success", "unstable", "height_oob", "cutoff", "truncated", "no_placement"})
+
+
+def seed_policy(seed):
+    """Cover the global RNGs used by legacy and external Python policies."""
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+
+
+def make_env(heuristic, physics_mode, expose_physics_obs, path=None):
+    options = dict(save_video_path=path, physics_mode=physics_mode,
+                   expose_physics_obs=expose_physics_obs)
+    if getattr(heuristic, "mixed", False):
+        return MixedBoxPlanningEnvWrapper(
+            allow_removal=getattr(heuristic, "allow_removal", True), **options)
+    return BoxPlanningEnvWrapper(**options)
+
+
+def run_episode_once(
+    heuristic, max_steps: int, seed: int, save_video: bool = False,
+    physics_mode: str = "rigid", expose_physics_obs: bool = True, video_dir: str = "video",
+    *, environment=None, verbose=False,
+) -> EpisodeResult:
+    """A supplied headless environment is reset here and closed by its owner."""
+    if max_steps <= 0 or seed < 0:
+        raise ValueError("max_steps must be positive and seed must be nonnegative")
+    path = None
     if save_video:
-        video_path = f"{video_dir}/{heuristic.name}__{physics_mode}.mp4"
-
-    env = BoxPlanningEnvWrapper(
-        save_video_path=video_path,
-        physics_mode=("soft" if soft else None),
-        expose_physics_obs=expose_physics_obs,
-    )
-
-    # -------- NEW: write runs/latest/run_context.json --------
+        if environment is not None:
+            raise ValueError("Video requires a fresh episode environment")
+        path = str(Path(video_dir) / f"{heuristic.name}__{physics_mode}__seed{seed}.mp4")
+    env = environment if environment is not None else make_env(
+        heuristic, physics_mode, expose_physics_obs, path)
     try:
-        from core.context import collect_run_context, write_latest_run_context
+        obs, _ = env.reset(seed=seed)
+        if hasattr(env, "env"):
+            env.env.verbose = verbose
+            env.env.record_transitions = False
+        # Simulator construction can also consume global random numbers.
+        seed_policy(seed)
+        if hasattr(heuristic, "prepare"):
+            heuristic.prepare(collect_run_context(env, seed=seed, max_steps=max_steps))
+        if hasattr(heuristic, "reset"):
+            heuristic.reset()
 
-        meta = run_context_meta or {}
-        ctx = collect_run_context(
-            env,
-            seed=meta.get("seed", seed),
-            max_steps=meta.get("max_steps", max_steps),
-            soft=meta.get("soft", soft),
-            expose_physics_obs=meta.get("expose_physics_obs", expose_physics_obs),
+        term = "cutoff"
+        error = None
+        for step in range(1, max_steps + 1):
+            try:
+                action = heuristic(obs)
+            except NoFeasiblePlacement:
+                term = "no_placement"
+                step -= 1
+                break
+            obs, _, terminated, truncated, info = env.step(action)
+            reason = info.get("termination_reason")
+            # An invalid slot leaves the state unchanged, so retrying can loop forever.
+            if terminated or reason in (4, "invalid_slot", "invalid_action"):
+                term = TERMINATION_REASONS.get(reason, str(reason) if reason is not None else "unknown")
+                if term == "invalid_action":
+                    error = info.get("error", "Invalid action")
+                break
+            if truncated:
+                term = "truncated"
+                break
+
+        # Use the same committed occupancy for normal, failed and time-limited rollouts.
+        metrics = compute_utilization_volume(env.env.obs["pallet_obs_density"])
+        return EpisodeResult(
+            seed=seed, requested_policy=heuristic.name,
+            actual_policy=getattr(heuristic, "actual_policy", heuristic.name),
+            util=metrics["util"], n_boxes=len(env.env.boxes_on_pallet_id),
+            steps=step, term=term, fallback_reason=getattr(heuristic, "fallback_reason", None),
+            policy_sha256=getattr(heuristic, "policy_sha256", None),
+            video=getattr(env.env, "video_path", None), error=error,
+            removals=getattr(env, "removals", 0),
         )
-        outp = write_latest_run_context(ctx)
-        print(f"[Context] wrote: {outp}")
-    except Exception as e:
-        print(f"[Context] write failed: {e}")
-
-    obs, _ = env.reset(seed=seed)
-
-    if hasattr(heuristic, "reset"):
-        heuristic.reset()
-
-    step = 0
-    done = False
-    last_util = 0.0
-
-    while (not done) and (step < max_steps):
-        action = heuristic(obs)
-        obs, reward, done, trunc, info = env.step(action)
-        step += 1
-        last_util = float(info.get("util", info.get("util_current", 0.0)))
-
-    if hasattr(env.env, "writer") and env.env.writer is not None:
-        env.env.writer.close()
-    del env
-
-    return float(last_util)
+    finally:
+        if environment is None:
+            env.close()
 
 
-def format_run_banner(
-    heuristic_name: str,
-    seed: int,
-    max_steps: int,
-    soft: bool,
-    no_physics_obs: bool,
-    no_video: bool,
-) -> str:
-    mode_str = "soft" if soft else "rigid"
+def run_episode(heuristic, max_steps=200, seed=0, save_video=True, soft=False,
+                expose_physics_obs=True, video_dir="video") -> float:
+    """Keep the scalar return value used by the interactive debug loop."""
+    result = run_episode_once(
+        heuristic, max_steps, seed, save_video, "soft" if soft else "rigid",
+        expose_physics_obs, video_dir, verbose=True,
+    )
+    print(f"[Episode] requested={result.requested_policy} actual={result.actual_policy} "
+          f"term={result.term} steps={result.steps} n_boxes={result.n_boxes} "
+          f"removals={result.removals} fallback={result.fallback_reason or 'none'}")
+    if result.error:
+        raise ValueError(result.error)
+    return result.util
+
+
+def format_run_banner(heuristic_name, seed, max_steps, soft, no_physics_obs, no_video):
     return (
-        "[Run] Heuristic={} | seed={} | max_steps={} | physics_mode={} | physics_obs={} | video={}".format(
-            heuristic_name,
-            seed,
-            max_steps,
-            mode_str,
-            "off" if no_physics_obs else "on",
-            "off" if no_video else "on",
-        )
+        f"[Run] Heuristic={heuristic_name} | seed={seed} | max_steps={max_steps} "
+        f"| physics_mode={'soft' if soft else 'rigid'} "
+        f"| physics_obs={'off' if no_physics_obs else 'on'} | video={'off' if no_video else 'on'}"
     )
