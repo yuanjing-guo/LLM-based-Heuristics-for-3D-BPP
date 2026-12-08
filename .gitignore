@@ -15,9 +15,15 @@ Thumbs.db
 
 # Mujoco / robosuite cache
 mjkey.txt
+MUJOCO_LOG.TXT
 
 # Logs & results
 logs/
+runs/
+runs_demo/
+report/eval__*.txt
+report/eval__*.jsonl
+demo/*llm_demo_generated.py
 results/
 video/
 
@@ -27,14 +33,11 @@ video/
 *.pth
 *.ckpt
 
-# # Local config
-# *.npy
-
 # Editor
 .vscode/
 .idea/
 
-# MODEL
+# Model weights
 lora_out/
 models/
 video_demo/

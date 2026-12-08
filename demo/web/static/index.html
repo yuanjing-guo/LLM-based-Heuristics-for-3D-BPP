@@ -1,151 +1,282 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <title>LLM Palletization Demo</title>
-  <style>
-    body {
-      font-family: sans-serif;
-      margin: 24px;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-    }
-    .card {
-      border: 1px solid #ddd;
-      border-radius: 12px;
-      padding: 16px;
-    }
-    button { margin: 4px; padding: 8px 10px; border-radius: 10px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
-    button:hover { background: #f6f6f6; }
-    input, select { margin: 4px; padding: 6px 8px; border-radius: 10px; border: 1px solid #ccc; }
-    #log {
-      height: 420px;
-      overflow: auto;
-      background: #0b0b0b;
-      color: #d8ffd8;
-      padding: 12px;
-      border-radius: 10px;
-      white-space: pre-wrap;
-    }
-    video { width: 100%; border-radius: 12px; background: #000; }
-    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    .muted { color: #666; font-size: 13px; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Palletization · MuJoCo</title>
+<style>
+  :root { color-scheme:light; --ink:#192c31; --muted:#576b70; --line:#d7dfdc; --accent:#126555; --paper:#f4f6f3; }
+  * { box-sizing:border-box }
+  body { margin:0; color:var(--ink); background:var(--paper); font:14px/1.5 system-ui,sans-serif }
+  .wrap { max-width:1250px; margin:auto; padding:0 clamp(16px,4vw,48px) }
+  header { border-bottom:1px solid var(--line); background:white }
+  header .wrap, .row, .brand, .status { display:flex; align-items:center; gap:10px }
+  header .wrap { min-height:66px; justify-content:space-between }
+  .brand { font-weight:690; font-size:17px; letter-spacing:-.4px }
+  .status, code, output, pre { font-family:ui-monospace,Consolas,monospace }
+  .status { font-size:12px; color:var(--muted) }
+  .status::before { content:""; width:8px; height:8px; background:#c48a3f; border-radius:50% }
+  .status[data-ready="true"]::before { background:#20866c }
+  main.wrap { padding-top:28px; padding-bottom:40px }
+  h1,h2,p { margin:0 }
+  h1 { font-size:clamp(24px,3vw,34px); letter-spacing:-1.1px; line-height:1.2; font-weight:670 }
+  h2 { font-size:16px; font-weight:650; letter-spacing:-.25px }
+  .sub { color:var(--muted); margin:6px 0 22px }
+  .layout { display:grid; grid-template-columns:310px minmax(0,1fr); gap:22px; align-items:start }
+  .panel { border:1px solid var(--line); background:white; border-radius:13px; overflow:hidden; min-width:0 }
+  .controls { padding:20px; display:grid; gap:15px }
+  .row { justify-content:space-between; min-width:0 }
+  .row>* { min-width:0 }
+  .inputs>* { flex:1 }
+  fieldset { margin:0; border:none; padding:0; min-width:0 }
+  label, legend { display:block; font-size:13px; font-weight:560 }
+  legend { padding:0; margin-bottom:5px }
+  input,select,button,textarea { font:inherit; color:inherit; border:1px solid #c6d1cf; border-radius:7px; background:white; padding:8px 10px; min-width:0 }
+  input[type=number], textarea, select { width:100%; margin-top:5px }
+  input[type=checkbox] { accent-color:var(--accent); margin:0; width:15px; height:15px }
+  .check { display:flex; align-items:center; gap:8px; cursor:pointer }
+  button,select { cursor:pointer }
+  button { font-weight:600 }
+  button:hover { background:#f0f5f2 }
+  button:disabled, fieldset:disabled { opacity:.62; cursor:wait }
+  :focus-visible { outline:3px solid #eb9a3e; outline-offset:2px }
+  .segments { background:#edf1ef; border-radius:8px; padding:3px; display:flex; gap:3px }
+  .segments button { flex:1; font-size:13px; padding:7px 3px; background:none; color:var(--muted); border:1px solid transparent }
+  .segments [aria-pressed=true] { color:var(--accent); background:white; border-color:#cfdcd7; box-shadow:0 1px 2px #123c2910 }
+  .primary { border:none; color:white; background:var(--accent); width:100%; padding:12px }
+  .primary:hover { background:#0d5346 }
+  .link { padding:0; border:0; color:var(--accent); font-size:13px }
+  code { color:var(--accent); font-size:12px; background:#e9f4ef; border-radius:4px; padding:3px 6px }
+  .note { font-size:12px; color:var(--muted) }
+  .live { padding:12px 0; border-block:1px solid var(--line) }
+  .live textarea { resize:vertical; font-size:13px }
+  .live button { margin-top:6px; font-size:13px }
+  .view { display:grid; gap:16px; min-width:0 }
+  .bar { padding:14px 18px; flex-wrap:wrap }
+  .bar select { width:min(64%,380px); font-size:12px; text-overflow:ellipsis; margin:0; padding:6px }
+  .stage { position:relative; background:#112228; aspect-ratio:16/9; color:#e7eeed; display:grid; place-items:center }
+  video { width:100%; height:100%; position:absolute; inset:0; object-fit:contain }
+  [hidden] { display:none!important }
+  #empty { padding:18px; font-size:15px; text-align:center }
+  #caption { background:#20353b; padding:10px 18px; font-size:12px; color:#e3eceb; overflow-wrap:anywhere }
+  .metrics { display:grid; grid-template-columns:repeat(4,1fr); padding:17px 0 }
+  .metrics div { padding:0 18px; border-right:1px solid var(--line) }
+  .metrics div:last-child { border:0 }
+  .metrics span { font-size:12px; color:var(--muted) }
+  output { display:block; font-weight:600; font-size:clamp(20px,2.1vw,28px); letter-spacing:-1px }
+  .metrics div:first-child output { color:var(--accent) }
+  #result { border-top:1px solid var(--line); padding:11px 18px; font-size:13px; overflow-wrap:anywhere }
+  details { padding:12px 18px }
+  summary { cursor:pointer; font-weight:600 }
+  pre { margin:10px 0 0; white-space:pre-wrap; max-height:130px; overflow:auto; font-size:12px; color:var(--muted) }
+  #alert { padding:10px 12px; margin-top:12px; color:#883b1c; background:#fff0dd; border-radius:8px; overflow-wrap:anywhere }
+  @media(max-width:850px) {
+    .layout { grid-template-columns:1fr }
+    .controls { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    .wide { grid-column:1/-1 }
+    .bar select { width:58% }
+  }
+  @media(max-width:520px) {
+    header .wrap { min-height:56px }
+    .brand { font-size:15px }
+    .status { font-size:11px }
+    .controls { padding:14px; gap:12px }
+    .segments button { font-size:12px }
+    .metrics div { padding:0 9px }
+    .metrics span { font-size:11px }
+    output { font-size:18px }
+    .bar { padding:12px }
+    .bar select { width:55% }
+  }
+</style>
 </head>
 <body>
-  <div class="card">
-    <h2>Controls</h2>
-
-    <div class="row">
-      <span class="muted">Buffer:</span>
-      <button onclick="setBuffer('first')">first</button>
-      <button onclick="setBuffer('full')">full</button>
-
-      <span class="muted" style="margin-left:10px;">Unstack:</span>
-      <button onclick="setUnstack('on')">on</button>
-      <button onclick="setUnstack('off')">off</button>
-
-      <button onclick="doReset()" style="margin-left:10px;">reset (naive)</button>
-    </div>
-
-    <div class="row" style="margin-top: 8px;">
-      <span class="muted">Seed</span>
-      <input id="seed" type="number" value="0" style="width: 90px;" />
-      <span class="muted">Steps</span>
-      <input id="steps" type="number" value="200" style="width: 110px;" />
-      <label class="muted"><input id="video" type="checkbox" checked /> video</label>
-      <button onclick="doEval()">eval</button>
-    </div>
-
-    <div class="row" style="margin-top: 8px;">
-      <span class="muted">Feedback</span>
-      <input id="fb" style="flex: 1; min-width: 320px;" placeholder="e.g. avoid height_oob; fill layer-by-layer; try x-scan then y-scan" />
-      <button onclick="doGen()">gen</button>
-    </div>
-
-    <div class="row" style="margin-top: 10px;">
-      <button onclick="refreshVideos()">refresh videos</button>
-      <select id="videoSel" onchange="playSelected()" style="flex: 1; min-width: 320px;"></select>
-    </div>
+<header><div class="wrap">
+  <div class="brand">
+    <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true">
+      <path d="M18 2 32 10 18 18 4 10Z" fill="#e1a04d"/>
+      <path d="M4 12 17 20 17 34 4 26Z" fill="#177966"/>
+      <path d="M32 12 19 20 19 34 32 26Z" fill="#193e43"/>
+    </svg>
+    Palletization Lab
   </div>
-
-  <div class="card">
-    <h2>Video</h2>
-    <video id="vid" controls></video>
+  <div id="status" class="status" role="status">Connecting</div>
+</div></header>
+<main class="wrap">
+  <h1>Physics-aware palletization</h1>
+  <p class="sub">Compare placement and removal decisions in MuJoCo with a repeatable box arrival order.</p>
+  <div class="layout">
+    <aside>
+      <fieldset class="panel controls" id="controls" disabled>
+        <div class="row wide"><h2>Episode settings</h2><button class="link" id="reset">Reset policy</button></div>
+        <fieldset><legend>Policy source</legend><div class="segments" data-key="source">
+          <button data-value="archive">Archived</button><button data-value="live">Live LLM</button>
+        </div></fieldset>
+        <fieldset><legend>Contact model</legend><div class="segments" data-key="physics">
+          <button data-value="rigid">Rigid</button><button data-value="soft">Soft</button>
+        </div></fieldset>
+        <fieldset><legend>Visible boxes</legend><div class="segments" data-key="buffer">
+          <button data-value="first">1 box</button><button data-value="full">5 boxes</button>
+        </div></fieldset>
+        <fieldset><legend>Destacking</legend><div class="segments" data-key="unstack">
+          <button data-value="off">Off</button><button data-value="on">On</button>
+        </div></fieldset>
+        <div class="row wide"><span class="note">Selected policy</span><code id="policy">—</code></div>
+        <div class="live wide" id="live" hidden>
+          <p class="note">Use a trusted model. Generated Python runs locally. Changing settings clears revisions.</p>
+          <label for="feedback">Feedback</label>
+          <textarea id="feedback" rows="3" maxlength="4000" placeholder="Prefer hard supports below soft boxes."></textarea>
+          <button id="generate">Apply feedback</button>
+          <p id="revision" class="note" role="status"></p>
+        </div>
+        <div class="row inputs wide">
+          <label>Seed<input id="seed" type="number" min="0" value="17" required></label>
+          <label>Step limit<input id="steps" type="number" min="1" value="200" required></label>
+        </div>
+        <label class="check wide"><input id="observations" type="checkbox" checked>Expose contact properties</label>
+        <label class="check wide"><input id="video" type="checkbox" checked>Record video</label>
+        <button id="run" class="primary wide">Run episode</button>
+      </fieldset>
+      <p id="alert" role="alert" hidden></p>
+    </aside>
+    <section class="view" aria-label="Simulation and results">
+      <div class="panel">
+        <div class="row bar"><h2>Simulation replay</h2>
+          <select id="clips" aria-label="Recording"></select>
+        </div>
+        <div class="stage">
+          <video id="player" controls muted loop playsinline hidden></video>
+          <p id="empty">Run an episode to record a replay.</p>
+        </div>
+        <div id="caption">No recording selected</div>
+      </div>
+      <section class="panel" aria-label="Last episode">
+        <div class="metrics">
+          <div><span>Utilization</span><output id="util">—</output></div>
+          <div><span>Boxes</span><output id="boxes">—</output></div>
+          <div><span>Removals</span><output id="removals">—</output></div>
+          <div><span>Steps</span><output id="count">—</output></div>
+        </div>
+        <div id="result" aria-live="polite">No episode evaluated in this tab.</div>
+      </section>
+      <details class="panel"><summary>Activity log</summary><pre id="log"></pre></details>
+    </section>
   </div>
-
-  <div class="card" style="grid-column: 1 / span 2;">
-    <h2>Logs</h2>
-    <div class="muted">实时输出（SSE）：gen/eval 的进度、util、错误等</div>
-    <pre id="log"></pre>
-  </div>
-
+</main>
 <script>
-  async function post(url, body=null) {
-    const opts = { method: "POST" };
-    if (body !== null) {
-      opts.headers = { "Content-Type": "application/x-www-form-urlencoded" };
-      opts.body = new URLSearchParams(body).toString();
+  const byId = id => document.getElementById(id);
+  const controls = byId("controls"), player = byId("player"), clips = byId("clips");
+  let lastVideo = null;
+  let connected = false;
+  function status() {
+    byId("status").dataset.ready = connected;
+    byId("status").textContent = connected ? "Local session" : "Reconnecting";
+  }
+  async function request(url, options) {
+    const response = await fetch(url, options);
+    const data = await response.json();
+    if (!response.ok || data.ok === false) {
+      const detail = data.detail || data.error;
+      throw new Error(Array.isArray(detail) ? detail[0].msg : detail || "Request failed.");
     }
-    const res = await fetch(url, opts);
-    return await res.json();
+    return data;
   }
-
-  async function setBuffer(mode){ await post(`/api/caps/buffer/${mode}`); }
-  async function setUnstack(mode){ await post(`/api/caps/unstack/${mode}`); }
-
-  async function doReset(){
-    await post("/api/reset");
+  const post = (url, body) => request(url, {method:"POST", body});
+  async function busy(action) {
+    controls.disabled = true;
+    byId("alert").hidden = true;
+    try {
+      await action();
+    } catch (error) {
+      byId("alert").textContent = error.message;
+      byId("alert").hidden = false;
+    } finally {
+      controls.disabled = false;
+      byId("run").textContent = "Run episode";
+    }
   }
-
-  async function doGen(){
-    const fb = document.getElementById("fb").value.trim();
-    if (!fb) return;
-    await post("/api/gen", { feedback: fb });
-  }
-
-  async function doEval(){
-    const seed = document.getElementById("seed").value;
-    const steps = document.getElementById("steps").value;
-    const video = document.getElementById("video").checked;
-    await post(`/api/eval?seed=${seed}&max_steps=${steps}&video=${video}`);
-    await refreshVideos();
-  }
-
-  async function refreshVideos(){
-    const r = await fetch("/api/videos");
-    const j = await r.json();
-    const sel = document.getElementById("videoSel");
-    sel.innerHTML = "";
-    j.videos.forEach(v=>{
-      const opt = document.createElement("option");
-      opt.value = v; opt.textContent = v;
-      sel.appendChild(opt);
+  function showCaps(caps) {
+    document.querySelectorAll(".segments").forEach(group => {
+      for (const button of group.children) {
+        button.setAttribute("aria-pressed", String(caps[group.dataset.key] === button.dataset.value));
+      }
     });
-    if (j.videos.length) {
-      sel.value = j.videos[0];
-      playSelected();
+    byId("policy").textContent = caps.policy;
+    byId("observations").checked = caps.observations === "on";
+    byId("live").hidden = caps.source !== "live";
+    byId("revision").textContent = "";
+  }
+  function configure(key, mode) {
+    return busy(async () => showCaps(await post("/api/caps/" + key + "/" + mode)));
+  }
+  document.querySelectorAll(".segments button").forEach(button => {
+    button.onclick = () => configure(button.parentElement.dataset.key, button.dataset.value);
+  });
+  byId("observations").onchange = e => configure("observations", e.target.checked ? "on" : "off");
+  byId("reset").onclick = () => busy(async () => {
+    showCaps(await post("/api/reset"));
+    byId("feedback").value = "";
+    byId("revision").textContent = "Policy reset.";
+  });
+  byId("generate").onclick = () => busy(async () => {
+    const feedback = byId("feedback").value.trim();
+    if (!feedback) throw new Error("Enter feedback before requesting a revision.");
+    const data = await post("/api/gen", new URLSearchParams({feedback}));
+    byId("revision").textContent = data.status === "queued" ? "Queued for the next run." : "Revision ready.";
+    byId("feedback").value = "";
+  });
+  function play(name) {
+    player.pause();
+    player.hidden = !name;
+    byId("empty").hidden = Boolean(name);
+    if (!name) {
+      player.removeAttribute("src");
+      player.load();
+      byId("caption").textContent = "No recording selected";
+      return;
     }
+    player.src = "/video_demo/" + encodeURIComponent(name);
+    byId("caption").textContent = (name === lastVideo ? "Last episode · " : "Saved recording · ") + name;
+    player.play().catch(() => {});
   }
-
-  function playSelected(){
-    const v = document.getElementById("videoSel").value;
-    if (!v) return;
-    const vid = document.getElementById("vid");
-    vid.src = `/video_demo/${v}`;
-    vid.load();
+  async function recordings(preferred) {
+    const data = await request("/api/videos");
+    clips.replaceChildren(new Option("Select a recording", ""));
+    for (const name of data.videos) clips.add(new Option(name, name));
+    clips.value = preferred === undefined ? (data.videos[0] || "") : (preferred || "");
+    play(clips.value);
   }
-
-  // SSE logs
-  const logBox = document.getElementById("log");
-  const es = new EventSource("/api/logs");
-  es.onmessage = (ev) => {
-    logBox.textContent += ev.data + "\n";
-    logBox.scrollTop = logBox.scrollHeight;
+  clips.onchange = () => play(clips.value);
+  byId("run").onclick = () => {
+    if (!byId("seed").reportValidity() || !byId("steps").reportValidity()) return;
+    const params = new URLSearchParams({
+      seed:byId("seed").value, max_steps:byId("steps").value, video:byId("video").checked
+    });
+    busy(async () => {
+      byId("run").textContent = "Running…";
+      const row = await post("/api/eval?" + params);
+      showCaps(row.settings);
+      byId("util").textContent = (100 * row.util).toFixed(2) + "%";
+      byId("boxes").textContent = row.n_boxes;
+      byId("removals").textContent = row.removals;
+      byId("count").textContent = row.steps;
+      const label = row.scored ? "Scored" : "Unscored · " + (row.fallback_reason || row.term);
+      byId("result").textContent = [label, row.actual_policy, row.settings.physics,
+        row.settings.buffer_size + " visible", "seed " + row.seed, row.term].join(" · ");
+      lastVideo = row.video;
+      byId("empty").textContent = "Video was off for this episode. Select a saved recording to replay it.";
+      await recordings(lastVideo);
+    });
   };
-
-  refreshVideos();
+  const events = new EventSource("/api/logs");
+  events.onopen = () => { connected = true; status(); };
+  events.onerror = () => { connected = false; status(); };
+  events.onmessage = event => {
+    const log = byId("log");
+    log.textContent = (log.textContent + event.data + "\n").split("\n").slice(-65).join("\n");
+    log.scrollTop = log.scrollHeight;
+  };
+  busy(async () => { showCaps(await request("/api/caps")); await recordings(); });
 </script>
 </body>
 </html>

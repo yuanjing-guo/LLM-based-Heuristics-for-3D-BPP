@@ -1,145 +1,135 @@
-import os
-import io
-import glob
-import queue
-import threading
+"""Single-user local FastAPI demo. Run with one worker on 127.0.0.1."""
+import asyncio
+import logging
+from collections import deque
+from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from threading import Lock
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
+from fastapi import FastAPI, Form, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi import FastAPI, Form
-# ✅ 关键：确保从“仓库根目录”启动 uvicorn 时，import demo.* 和 import heuristics.* 都OK
-# 你只要按下面“启动方式”从仓库根目录运行，就不需要改 sys.path。
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-# 你之前已经做了 demo 强隔离：LLMBasedHeuristicDemo + demo runner
-from demo.llm_entry_demo import LLMBasedHeuristicDemo  # 你已有/我下面也给你版本
-# 如果你没有这个 runner_demo，就用我下面给你的 demo/runner.py
-from demo.runner import run_episode_demo
+from demo.runner import DemoSession
 
-app = FastAPI()
 
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+STATIC = Path(__file__).resolve().parent / "static"
+LOGGER = logging.getLogger(__name__)
 
-VIDEO_DIR = Path("video_demo")
-VIDEO_DIR.mkdir(exist_ok=True)
 
-RUNS_DIR = Path("runs_demo") / "latest"
-RUNS_DIR.mkdir(parents=True, exist_ok=True)
+def create_app(video_dir="video_demo"):
+    app = FastAPI(title="Palletization demo")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    session = DemoSession(video_dir=video_dir)
+    # TaskConfig and the live revision belong to one local session.
+    lock = Lock()
+    events = deque(maxlen=64)
+    event_lock = Lock()
 
-# 静态资源 & 视频目录
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-app.mount("/video_demo", StaticFiles(directory=str(VIDEO_DIR)), name="video_demo")
+    def log(message):
+        with event_lock:
+            event_id = events[-1][0] + 1 if events else 1
+            events.append((event_id, message))
 
-# --------- 日志队列（SSE）---------
-log_q: "queue.Queue[str]" = queue.Queue()
-lock = threading.Lock()
+    @app.middleware("http")
+    async def local_posts(request: Request, call_next):
+        origin = request.headers.get("origin")
+        if request.method == "POST" and origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "Cross-origin changes are disabled."}, status_code=403)
+        return await call_next(request)
 
-def log(msg: str):
-    log_q.put(str(msg))
+    @app.get("/", response_class=HTMLResponse)
+    def index():
+        return (STATIC / "index.html").read_text(encoding="utf-8")
 
-# --------- 全局 demo heuristic（本机展示足够）---------
-# 你也可以在 UI 里加按钮切 soft / physics_obs，这里先固定：
-demo = LLMBasedHeuristicDemo(soft=False, expose_physics_obs=True)
-
-@app.get("/", response_class=HTMLResponse)
-def index():
-    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-
-@app.get("/api/caps")
-def get_caps():
-    return JSONResponse(demo.get_capabilities())
-
-@app.post("/api/caps/buffer/{mode}")
-def set_buffer(mode: str):
-    mode = (mode or "").strip().lower()
-    if mode not in ("first", "full"):
-        return JSONResponse({"ok": False, "error": "mode must be first|full"})
-    demo.set_capability("buffer", mode)
-    log(f"[Caps] buffer={mode}")
-    return JSONResponse({"ok": True})
-
-@app.post("/api/caps/unstack/{mode}")
-def set_unstack(mode: str):
-    mode = (mode or "").strip().lower()
-    if mode not in ("on", "off"):
-        return JSONResponse({"ok": False, "error": "mode must be on|off"})
-    demo.set_capability("unstack", mode)
-    log(f"[Caps] unstack={mode}")
-    return JSONResponse({"ok": True})
-
-@app.post("/api/reset")
-def reset_llm():
-    demo.reset_to_naive()
-    log("[Reset] reset_to_naive()")
-    return JSONResponse({"ok": True})
-
-@app.post("/api/gen")
-def gen(feedback: str = Form(...)):
-    feedback = (feedback or "").strip()
-    if not feedback:
-        log("[Gen] ERROR: feedback is empty (did you send as Form?)")
-        return JSONResponse({"ok": False, "error": "feedback is empty"})
-
-    log(f"[Gen] feedback={feedback}")
-
-    try:
+    @app.get("/api/caps")
+    def capabilities():
         with lock:
-            demo.regenerate(feedback)
-    except Exception as e:
-        log(f"[Gen] ERROR: {repr(e)}")
-        return JSONResponse({"ok": False, "error": repr(e)})
+            return session.capabilities()
 
-    log("[Gen] done")
-    return JSONResponse({"ok": True})
-@app.post("/api/eval")
-def eval(seed: int = 0, max_steps: int = 200, video: bool = True):
-    log(f"[Eval] seed={seed} max_steps={max_steps} video={video}")
-    try:
+    @app.post("/api/caps/{key}/{mode}")
+    def configure(key: str, mode: str):
         with lock:
-            util = run_episode_demo(
-                demo,
-                max_steps=max_steps,
-                seed=seed,
-                save_video=bool(video),
-                soft=demo.soft,
-                expose_physics_obs=demo.expose_physics_obs,
-                video_dir=str(VIDEO_DIR),
-                run_context_meta={
-                    "seed": seed,
-                    "max_steps": max_steps,
-                    "soft": demo.soft,
-                    "expose_physics_obs": demo.expose_physics_obs,
-                    "caps": demo.get_capabilities(),
-                },
-            )
-    except Exception as e:
-        log(f"[Eval] ERROR: {repr(e)}")
-        return JSONResponse({"ok": False, "error": repr(e)})
+            try:
+                session.set_capability(key, mode)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            caps = session.capabilities()
+            log(f"Selected {caps['policy']} · {caps['physics']} · {caps['buffer_size']} visible")
+            return {"ok": True, **caps}
 
-    log(f"[Eval] util={util:.4f}")
-    return JSONResponse({"ok": True, "util": util})
-@app.get("/api/logs")
-def stream_logs():
-    def event_gen():
-        yield "data: [SSE] connected\n\n"
-        while True:
-            msg = log_q.get()
-            yield f"data: {msg}\n\n"
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+    @app.post("/api/reset")
+    def reset():
+        with lock:
+            session.reset()
+            log("Policy and feedback cleared.")
+            return {"ok": True, **session.capabilities()}
 
-@app.get("/api/videos")
-def list_videos():
-    vids = sorted(glob.glob(str(VIDEO_DIR / "*.mp4")), key=os.path.getmtime, reverse=True)
-    return JSONResponse({"videos": [os.path.basename(v) for v in vids]})
+    @app.post("/api/gen")
+    def generate(feedback: str = Form(..., min_length=1, max_length=4000)):
+        with lock:
+            try:
+                status = session.revise(feedback)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            log(f"Revision {status}.")
+            return {"ok": True, "status": status}
 
-@app.get("/api/logs")
-def stream_logs():
-    def event_gen():
-        while True:
-            msg = log_q.get()
-            # SSE 格式：每条消息一行 data:
-            yield f"data: {msg}\n\n"
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+    @app.post("/api/eval")
+    def evaluate(seed: int = Query(0, ge=0), max_steps: int = Query(200, gt=0),
+                 video: bool = True):
+        with lock:
+            caps = session.capabilities()
+            log(f"Running {caps['policy']} · seed {seed} · limit {max_steps}")
+            try:
+                result = session.evaluate(seed=seed, max_steps=max_steps, video=video)
+            except Exception as exc:
+                LOGGER.exception("Episode failed")
+                log("Episode failed. Check the server log.")
+                raise HTTPException(500, "Episode failed. Check the server log.") from exc
+            row = asdict(result)
+            row["video"] = Path(result.video).name if result.video else None
+            status = "scored" if result.scored else "unscored"
+            log(f"{result.actual_policy} · {result.term} · {status} · {result.util:.2%} occupied")
+            return {"ok": not result.error, "scored": result.scored, "settings": caps, **row}
+
+    @app.get("/api/logs")
+    async def stream_logs(request: Request):
+        # A separate cursor lets multiple tabs see the same bounded history.
+        async def stream():
+            last = request.headers.get("last-event-id", "")
+            cursor = int(last) if last.isdecimal() else 0
+            yield ": connected\n\n"
+            while not await request.is_disconnected():
+                with event_lock:
+                    if events and cursor > events[-1][0]:
+                        cursor = 0
+                    batch = [event for event in events if event[0] > cursor]
+                for cursor, message in batch:
+                    yield f"id: {cursor}\ndata: {message}\n\n"
+                await asyncio.sleep(0.35)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/videos")
+    def videos():
+        with lock:
+            clips = [p for p in session.video_dir.glob("*.mp4") if p.is_file() and not p.is_symlink()]
+            clips.sort(key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)
+            return {"videos": [p.name for p in clips]}
+
+    @app.get("/video_demo/{filename}")
+    def video_file(filename: str):
+        path = session.video_dir / filename
+        if (path.name != filename or path.suffix != ".mp4" or path.is_symlink()
+                or not path.is_file()):
+            raise HTTPException(404, "Recording not found.")
+        return FileResponse(path, media_type="video/mp4")
+
+    return app
+
+
+app = create_app()

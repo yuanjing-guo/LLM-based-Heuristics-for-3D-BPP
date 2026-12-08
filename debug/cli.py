@@ -3,7 +3,7 @@ import importlib
 from typing import Dict, Type
 
 from core.runner import run_episode, format_run_banner
-from core.registry import build_registry
+from core.registry import build_registry, public_names, reserved_name, resolve_policy
 from debug.storage import write_archive
 
 
@@ -15,7 +15,7 @@ def _print_help():
         "  gen <feedback>       Regenerate LLM heuristic with feedback\n"
         "  save <name>          Save current LLM policy as heuristics/llm_archives/<name>.py\n"
         "  start <name|0>       Switch starting heuristic (0 means llm_based)\n"
-        "  list                 List all available heuristics\n"
+        "  list                 List current heuristics\n"
         "  quit                 Exit debug\n"
     )
 
@@ -36,11 +36,11 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
     start = _resolve_start(args.debug_start)
     if not start:
         raise SystemExit("ERROR: --debug_start is required when --debug is set.")
-    if start not in registry:
-        raise SystemExit(f"ERROR: debug_start '{start}' not found. Available: {sorted(registry.keys())}")
-
+    try:
+        heuristic = resolve_policy(start, registry)()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     current_name = start
-    heuristic = registry[current_name]()
 
     _print_help()
 
@@ -61,7 +61,7 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
             break
 
         if cmd == "list":
-            print("\n".join(sorted(registry.keys())))
+            print("\n".join(public_names(registry)))
             continue
 
         if cmd == "start":
@@ -69,11 +69,12 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
             if not target:
                 print("Usage: start <name|0>")
                 continue
-            if target not in registry:
-                print(f"Unknown heuristic '{target}'. Use 'list' to see options.")
+            try:
+                heuristic = resolve_policy(target, registry)()
+            except ValueError as exc:
+                print(str(exc))
                 continue
             current_name = target
-            heuristic = registry[current_name]()
             print(f"[Debug] switched to: {current_name}")
             continue
 
@@ -116,7 +117,7 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
                 print("Usage: save <name>")
                 continue
 
-            if rest in registry:
+            if reserved_name(rest, registry):
                 print("[Save] A policy already uses that name.")
                 continue
             # Need LLM code to save

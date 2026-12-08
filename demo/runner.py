@@ -1,97 +1,103 @@
-from typing import Optional, Dict, Any
+"""State shared by the terminal and local web demo. All scoring lives in core.runner."""
 from pathlib import Path
 
-from env import BoxPlanningEnvWrapper
+from core import runner
+from core.context import task_scope
+from core.registry import build_registry, reserved_name
+from debug.storage import write_archive
 
-def _write_latest_run_context(ctx: Dict[str, Any]) -> str:
-    import json
-    out_dir = Path("runs_demo") / "latest"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    outp = out_dir / "run_context.json"
-    outp.write_text(json.dumps(ctx, indent=2), encoding="utf-8")
-    return str(outp)
 
-def _collect_run_context(env: BoxPlanningEnvWrapper, *, seed: int, max_steps: int, soft: bool, expose_physics_obs: bool, meta: Dict[str, Any]) -> Dict[str, Any]:
-    # 你 env 里通常这些属性都能拿到；拿不到就保守写 None
-    X = getattr(env, "X", None)
-    Y = getattr(env, "Y", None)
-    H = getattr(env, "H", None)
+class DemoSession:
+    """Keep live revisions for a single task and invalidate them when its schema changes."""
 
-    # 尽量从 env.env 或 wrapper 中拿离散尺寸（按你项目实际）
-    inner = getattr(env, "env", None)
-    if inner is not None:
-        X = X if X is not None else getattr(inner, "X", None)
-        Y = Y if Y is not None else getattr(inner, "Y", None)
-        H = H if H is not None else getattr(inner, "H", None)
-
-    ctx = {
-        "seed": seed,
-        "max_steps": max_steps,
-        "physics_mode": "soft" if soft else "rigid",
-        "expose_physics_obs": bool(expose_physics_obs),
-        "X": X, "Y": Y, "H": H,
-        # meta 里放 caps 等
-        **(meta or {}),
+    choices = {
+        "source": ("archive", "live"),
+        "buffer": ("first", "full"),
+        "unstack": ("off", "on"),
+        "physics": ("rigid", "soft"),
+        "observations": ("on", "off"),
     }
-    return ctx
 
-def run_episode_demo(
-    heuristic,
-    max_steps: int = 200,
-    seed: int = 0,
-    save_video: bool = True,
-    soft: bool = False,
-    expose_physics_obs: bool = True,
-    video_dir: str = "video_demo",
-    run_context_meta: Optional[Dict[str, Any]] = None,
-) -> float:
-    physics_mode = "soft" if soft else "rigid"
+    def __init__(self, *, task=None, soft=False, expose_physics_obs=True, video_dir="video_demo"):
+        self.task = dict(task or {})
+        self.full_size = self.task.get("buffer_size", 5)
+        self.video_dir = Path(video_dir)
+        self.registry = build_registry()
+        self._caps = {
+            "source": "archive",
+            "buffer": "full" if self.full_size > 1 and "buffer_size" in self.task else "first",
+            "unstack": "off",
+            "physics": "soft" if soft else "rigid",
+            "observations": "on" if expose_physics_obs else "off",
+        }
+        self.reset()
 
-    video_path = None
-    if save_video:
-        from pathlib import Path
-        Path(video_dir).mkdir(exist_ok=True)
-        video_path = f"{video_dir}/{heuristic.name}__{physics_mode}__seed{seed}.mp4"
+    @property
+    def policy_name(self):
+        if self._caps["source"] == "archive":
+            return "destacking_" + self._caps["unstack"]
+        return "llm_mixed" if self._caps["unstack"] == "on" else "llm_based"
 
-    env = BoxPlanningEnvWrapper(
-        save_video_path=video_path,
-        physics_mode=("soft" if soft else None),
-        expose_physics_obs=expose_physics_obs,
-    )
+    @property
+    def task_config(self):
+        size = 1 if self._caps["buffer"] == "first" else self.full_size
+        return {**self.task, "buffer_size": size}
 
-    # 写 demo 的 run_context（给 prompt 读）
-    try:
-        meta = run_context_meta or {}
-        ctx = _collect_run_context(
-            env,
-            seed=meta.get("seed", seed),
-            max_steps=meta.get("max_steps", max_steps),
-            soft=meta.get("soft", soft),
-            expose_physics_obs=meta.get("expose_physics_obs", expose_physics_obs),
-            meta=meta,
-        )
-        outp = _write_latest_run_context(ctx)
-        print(f"[Context] wrote: {outp}")
-    except Exception as e:
-        print(f"[Context] write failed: {e}")
+    def capabilities(self):
+        return {**self._caps, "buffer_size": self.task_config["buffer_size"],
+                "policy": self.policy_name}
 
-    obs, _ = env.reset(seed=seed)
+    def set_capability(self, key, value):
+        if value not in self.choices.get(key, ()):
+            raise ValueError(f"Unknown setting {key}={value}")
+        if self._caps[key] != value:
+            self._caps[key] = value
+            self.reset()
 
-    if hasattr(heuristic, "reset"):
-        heuristic.reset()
+    def reset(self):
+        self._policy = None
+        self._last_run = None
 
-    step = 0
-    done = False
-    last_util = 0.0
+    def _active_policy(self):
+        if self._policy is None:
+            self._policy = self.registry[self.policy_name]()
+        return self._policy
 
-    while (not done) and (step < max_steps):
-        action = heuristic(obs)
-        obs, reward, done, trunc, info = env.step(action)
-        step += 1
-        last_util = float(info.get("util", info.get("util_current", 0.0)))
+    def evaluate(self, *, seed, max_steps, video):
+        self._last_run = None
+        with task_scope(self.task_config):
+            runner.seed_policy(seed)
+            result = runner.run_episode_once(
+                self._active_policy(), max_steps=max_steps, seed=seed, save_video=video,
+                physics_mode=self._caps["physics"],
+                expose_physics_obs=self._caps["observations"] == "on",
+                video_dir=str(self.video_dir),
+            )
+        self._last_run = result
+        return result
 
-    if hasattr(env.env, "writer") and env.env.writer is not None:
-        env.env.writer.close()
-    del env
+    def revise(self, feedback):
+        if self._caps["source"] != "live":
+            raise ValueError("Select the live model before sending feedback.")
+        if not feedback.strip():
+            raise ValueError("Feedback is empty.")
+        with task_scope(self.task_config):
+            policy = self._active_policy()
+            policy.regenerate(feedback.strip())
+        self._last_run = None
+        if policy.fallback_reason:
+            raise ValueError(f"Revision failed ({policy.fallback_reason}).")
+        return "ready" if policy.get_current_code() else "queued"
 
-    return float(last_util)
+    def save(self, name):
+        if reserved_name(name, self.registry):
+            raise ValueError("A policy already uses that name.")
+        if self._caps["source"] != "live" or self._policy is None or not self._policy.get_current_code():
+            raise ValueError("No generated policy to save.")
+        meta = {**self.capabilities(), "mixed": self._caps["unstack"] == "on",
+                "task": self.task_config, "policy_sha256": self._policy.policy_sha256}
+        if self._last_run is not None:
+            meta["seed"] = self._last_run.seed
+        path = write_archive(name, self._policy.get_current_code(), meta=meta, overwrite=False)
+        self.registry = build_registry()
+        return path
