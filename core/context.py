@@ -1,23 +1,61 @@
 """Describe the current episode directly from the initialized simulator."""
+
 import json
 import math
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from threading import RLock
 
+from robosuite import macros
+
+from envs.contact import (
+    MAX_DISPLACEMENT,
+    MAX_TILT_RAD,
+    PROTOCOL,
+    SETTLE_STEPS,
+    contact_parameters,
+)
+from envs.geometry import MIN_SUPPORT
 from helpers.task_config import TaskConfig
+
+_TASK_LOCK = RLock()
+_TEMPLATES = TaskConfig.box.type_dict
+_DEFAULT_BUFFER = TaskConfig.buffer_size
+
+
+def protocol_settings(mode):
+    return dict(
+        protocol=PROTOCOL,
+        bin_size=TaskConfig.bin_size,
+        pallet_size=TaskConfig.pallet.size,
+        height_bins=TaskConfig.pallet.max_pallet_height,
+        timestep=macros.SIMULATION_TIMESTEP,
+        settle_steps=SETTLE_STEPS,
+        max_displacement=MAX_DISPLACEMENT,
+        max_rotation_rad=float(MAX_TILT_RAD),
+        min_support=MIN_SUPPORT,
+        contact=[
+            contact_parameters(mode, b["softness"]) for b in TaskConfig.box.type_dict.values()
+        ],
+    )
 
 
 TERMINATION_REASONS = {
-    0: "continue", 2: "unstable", 3: "success", 4: "invalid_slot", 5: "height_oob",
+    0: "continue",
+    2: "unstable",
+    3: "success",
+    4: "invalid_slot",
+    5: "height_oob",
 }
 
 
-def collect_run_context(env_wrapper, *, seed: Optional[int] = None,
-                        max_steps: Optional[int] = None) -> dict:
+def collect_run_context(
+    env_wrapper, *, seed: int | None = None, max_steps: int | None = None
+) -> dict:
     env = env_wrapper.env
     x, y = map(int, env.pallet_size_discrete[:2])
     context = {
+        "protocol": PROTOCOL,
         "seed": seed,
         "max_steps": max_steps,
         "physics_mode": env.physics_mode,
@@ -34,7 +72,7 @@ def collect_run_context(env_wrapper, *, seed: Optional[int] = None,
             "return_tuple": "(box_slot, rot_id, x, y)",
             "constraints": [
                 "The full footprint must fit inside the pallet.",
-                "Height overflow ends the episode.",
+                "Reject height overflow. Signal candidate exhaustion explicitly.",
             ],
         },
         "termination_reasons": TERMINATION_REASONS.copy(),
@@ -53,34 +91,53 @@ def collect_run_context(env_wrapper, *, seed: Optional[int] = None,
 
 
 def add_task_args(parser):
-    parser.add_argument("--buffer_size", type=int, help="Visible candidates (1 online, 5 semi-online).")
-    parser.add_argument("--task", type=Path, help=(
-        'JSON overrides, e.g. {"buffer_size":5,"boxes":[{"type":1,"count":20},'
-        '{"type":2,"size":[0.04,0.03,0.03]}]}. Sizes are half-extents in metres. '
-        'Each listed type inherits its material and other unspecified properties.'))
+    parser.add_argument(
+        "--buffer_size", type=int, help="Visible candidates (1 online, 5 semi-online)."
+    )
+    parser.add_argument(
+        "--task",
+        type=Path,
+        help=(
+            'JSON overrides, e.g. {"buffer_size":5,"boxes":[{"type":1,"count":20},'
+            '{"type":2,"size":[0.04,0.03,0.03]}]}. Sizes are half-extents in metres. '
+            "Each listed type inherits its material and other unspecified properties."
+        ),
+    )
 
 
 def _positive(value, field, integer=False):
-    if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-            or (integer and type(value) is not int)):
+    if (
+        type(value) not in (int, float)
+        or not math.isfinite(value)
+        or value <= 0
+        or (integer and type(value) is not int)
+    ):
         raise ValueError(f"Invalid {field}: {value!r}")
     return value
 
 
 def read_task(args):
     config = json.loads(args.task.read_text(encoding="utf-8")) if args.task else {}
+    return validate_task(config, args.buffer_size)
+
+
+def validate_task(config, buffer_size=None):
     if not isinstance(config, dict) or set(config) - {"buffer_size", "boxes"}:
         raise ValueError("A task may define buffer_size and boxes")
-    if args.buffer_size is not None:
-        config["buffer_size"] = args.buffer_size
-    _positive(config.get("buffer_size", TaskConfig.buffer_size), "buffer_size", True)
+    config = dict(config)
+    if buffer_size is not None:
+        config["buffer_size"] = buffer_size
+    _positive(config.get("buffer_size", _DEFAULT_BUFFER), "buffer_size", True)
     if "boxes" in config:
         if not isinstance(config["boxes"], list) or not config["boxes"]:
             raise ValueError("boxes must be a nonempty list")
         for box in config["boxes"]:
-            if (not isinstance(box, dict) or type(box.get("type")) is not int
-                    or box["type"] not in TaskConfig.box.type_dict
-                    or set(box) - {"type", "count", "density", "softness", "size", "friction"}):
+            if (
+                not isinstance(box, dict)
+                or type(box.get("type")) is not int
+                or box["type"] not in _TEMPLATES
+                or set(box) - {"type", "count", "density", "softness", "size", "friction"}
+            ):
                 raise ValueError(f"Invalid box type or fields: {box!r}")
             for key, value in box.items():
                 if key in ("size", "friction"):
@@ -88,17 +145,32 @@ def read_task(args):
                         raise ValueError(f"{key} requires three numbers")
                     for v in value:
                         _positive(v, key)
-                        if key == "size" and not math.isclose(2 * v / TaskConfig.bin_size,
-                                                              round(2 * v / TaskConfig.bin_size)):
+                        if key == "size" and not math.isclose(
+                            2 * v / TaskConfig.bin_size, round(2 * v / TaskConfig.bin_size)
+                        ):
                             raise ValueError("Full box dimensions must be whole grid cells")
                 else:
                     _positive(value, key, key in ("type", "count"))
-    return config
+    boxes = []
+    for spec in config.get("boxes", [{"type": k} for k in _TEMPLATES]):
+        template = _TEMPLATES[spec["type"]]
+        values = {k: v for k, v in template.items() if k != "material"}
+        values.update(spec)
+        for key in ("size", "friction"):
+            values[key] = list(values[key])
+        boxes.append(values)
+    return dict(buffer_size=config.get("buffer_size", _DEFAULT_BUFFER), boxes=boxes)
 
 
 @contextmanager
 def task_scope(config):
     """Scope the legacy class-based configuration to a single experiment per process."""
+    with _TASK_LOCK, _apply_task(validate_task(config)):
+        yield
+
+
+@contextmanager
+def _apply_task(config):
     base = TaskConfig.box.type_dict
     old_buffer = TaskConfig.buffer_size
     try:
@@ -106,9 +178,10 @@ def task_scope(config):
         if "boxes" in config:
             types = {}
             for i, box in enumerate(config["boxes"], 1):
-                overrides = {k: tuple(v) if isinstance(v, list) else v
-                             for k, v in box.items() if k != "type"}
-                types[i] = {**base[box["type"]], **overrides}
+                overrides = {
+                    k: tuple(v) if isinstance(v, list) else v for k, v in box.items() if k != "type"
+                }
+                types[i] = {**_TEMPLATES[box["type"]], **overrides}
             TaskConfig.box.type_dict = types
             TaskConfig.box.n_type = len(types)
         yield

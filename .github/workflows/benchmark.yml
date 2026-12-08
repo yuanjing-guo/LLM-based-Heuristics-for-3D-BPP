@@ -66,9 +66,9 @@ jobs:
           task="configs/dataset$DATASET.json"
           options=()
           case "$SUITE" in
-            rigid) policies=best_fit,before_training,worker_guidance,expert_guidance,expert_guidance_2,expert_guidance_3 ;;
+            rigid) policies=best_fit,before_training_v2,worker_guidance_v2,expert_guidance_v2,expert_guidance_2_v2,expert_guidance_3_v2 ;;
             soft)
-              policies=before_training_soft,worker_guidance_simple_soft,worker_guidance_specific_soft,expert_guidance_soft
+              policies=before_training_soft_v2,worker_guidance_simple_soft_v2,worker_guidance_specific_soft_v2,expert_guidance_soft_v2
               options=(--soft) ;;
             online|sensitivity)
               policies=destacking_off,destacking_on
@@ -101,6 +101,7 @@ jobs:
           path, = Path("results").glob("*.jsonl")
           rows = [json.loads(line) for line in path.read_text().splitlines()]
           for row in rows:
+              assert row["protocol"] == "pallet-v2"
               assert row["task"] == task and row["physics_mode"] == ("rigid" if suite == "rigid" else "soft")
               assert row["expose_physics_obs"] and not row["save_video"] and row["max_steps"] == 200
               print("TRIAL", json.dumps({k: row[k] for k in (
@@ -170,10 +171,7 @@ jobs:
             >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: benchmark-summary
+          name: pallet-v2-summary
           path: |
-            report/benchmark.csv
-            assets/benchmark.svg
-            assets/destacking.svg
-            assets/comparison.gif
+            results/pallet-v2/
           if-no-files-found: error

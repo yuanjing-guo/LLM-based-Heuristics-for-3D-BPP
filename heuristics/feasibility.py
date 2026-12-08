@@ -1,6 +1,9 @@
 # heuristics/feasibility.py
 import numpy as np
 
+from envs.contact import HARD_THRESHOLD
+from envs.geometry import MIN_SUPPORT, landing_height
+
 
 class NoFeasiblePlacement(Exception):
     """The policy exhausted its legal candidates for the current observation."""
@@ -13,10 +16,15 @@ class RemovalFeasibilityChecker:
     def is_top_removable(density, footprint):
         x, y, z, dx, dy, dz = map(int, footprint)
         width, depth, height = density.shape
-        if (min(x, y, z) < 0 or min(dx, dy, dz) <= 0 or x + dx > width
-                or y + dy > depth or z + dz > height):
+        if (
+            min(x, y, z) < 0
+            or min(dx, dy, dz) <= 0
+            or x + dx > width
+            or y + dy > depth
+            or z + dz > height
+        ):
             return False
-        return not np.any(density[x:x + dx, y:y + dy, z + dz:] > 0)
+        return not np.any(density[x : x + dx, y : y + dy, z + dz :] > 0)
 
     @classmethod
     def compute_removable_mask(cls, density, footprints):
@@ -35,7 +43,7 @@ class FeasibilityChecker:
       - Placement occupies [x:x+dx, y:y+dy, z:z+dz)
     """
 
-    def __init__(self, X: int, Y: int, H: int, min_support_ratio: float = 0.8):
+    def __init__(self, X: int, Y: int, H: int, min_support_ratio: float = MIN_SUPPORT):
         self.X = int(X)
         self.Y = int(Y)
         self.H = int(H)
@@ -52,23 +60,23 @@ class FeasibilityChecker:
         Because slicing in Python uses half-open interval [x, x+dx),
         the largest valid x is X-dx (inclusive).
         """
-        x = int(x); y = int(y); dx = int(dx); dy = int(dy)
+        x = int(x)
+        y = int(y)
+        dx = int(dx)
+        dy = int(dy)
 
         if dx <= 0 or dy <= 0:
             return False
 
-        return (
-            (x >= 0) and (y >= 0) and
-            (x + dx <= self.X) and
-            (y + dy <= self.Y)
-        )
+        return (x >= 0) and (y >= 0) and (x + dx <= self.X) and (y + dy <= self.Y)
 
     def height_ok(self, z: int, dz: int) -> bool:
         """
         HARD constraint:
         Box height must not exceed pallet height.
         """
-        z = int(z); dz = int(dz)
+        z = int(z)
+        dz = int(dz)
         if dz <= 0:
             return False
         return (z >= 0) and (z + dz <= self.H)
@@ -92,7 +100,7 @@ class FeasibilityChecker:
             return False
 
         # NOTE: caller must ensure within pallet, otherwise slicing can be wrong
-        support_area = pallet_obs[x:x + dx, y:y + dy, z - 1]
+        support_area = pallet_obs[x : x + dx, y : y + dy, z - 1]
 
         if support_area.size == 0:
             return False
@@ -100,7 +108,9 @@ class FeasibilityChecker:
         support_ratio = float(np.mean(support_area > 0))
         return support_ratio >= self.min_support_ratio
 
-    def is_feasible(self, pallet_obs: np.ndarray, x: int, y: int, dx: int, dy: int, dz: int, z: int) -> bool:
+    def is_feasible(
+        self, pallet_obs: np.ndarray, x: int, y: int, dx: int, dy: int, dz: int, z: int
+    ) -> bool:
         """
         Final feasibility = intersection of all HARD constraints
         + support proxy.
@@ -113,5 +123,17 @@ class FeasibilityChecker:
         return (
             self.is_within_pallet(x, y, dx, dy)
             and self.height_ok(z, dz)
+            and z == landing_height(pallet_obs, x, y, dx, dy)
             and self.supported(pallet_obs, x, y, dx, dy, z)
         )
+
+
+def full_hard_support(obs, x, y, z, dx, dy):
+    if z <= 0:
+        return False
+    area = np.s_[x : x + dx, y : y + dy, z - 1]
+    labels = obs["pallet_obs_softness"][area]
+    return bool(
+        np.all(obs["pallet_obs_density"][area] > 0)
+        and np.all((labels > 0) & (labels <= HARD_THRESHOLD))
+    )

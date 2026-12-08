@@ -1,10 +1,12 @@
 """State shared by the terminal and local web demo. All scoring lives in core.runner."""
+
 from pathlib import Path
 
 from core import runner
-from core.context import task_scope
+from core.context import task_scope, validate_task
 from core.registry import build_registry, reserved_name
 from debug.storage import write_archive
+from envs.contact import PROTOCOL
 
 
 class DemoSession:
@@ -41,11 +43,15 @@ class DemoSession:
     @property
     def task_config(self):
         size = 1 if self._caps["buffer"] == "first" else self.full_size
-        return {**self.task, "buffer_size": size}
+        return validate_task(self.task, size)
 
     def capabilities(self):
-        return {**self._caps, "buffer_size": self.task_config["buffer_size"],
-                "policy": self.policy_name}
+        return {
+            **self._caps,
+            "protocol": PROTOCOL,
+            "buffer_size": self.task_config["buffer_size"],
+            "policy": self.policy_name,
+        }
 
     def set_capability(self, key, value):
         if value not in self.choices.get(key, ()):
@@ -68,7 +74,10 @@ class DemoSession:
         with task_scope(self.task_config):
             runner.seed_policy(seed)
             result = runner.run_episode_once(
-                self._active_policy(), max_steps=max_steps, seed=seed, save_video=video,
+                self._active_policy(),
+                max_steps=max_steps,
+                seed=seed,
+                save_video=video,
                 physics_mode=self._caps["physics"],
                 expose_physics_obs=self._caps["observations"] == "on",
                 video_dir=str(self.video_dir),
@@ -92,10 +101,18 @@ class DemoSession:
     def save(self, name):
         if reserved_name(name, self.registry):
             raise ValueError("A policy already uses that name.")
-        if self._caps["source"] != "live" or self._policy is None or not self._policy.get_current_code():
+        if (
+            self._caps["source"] != "live"
+            or self._policy is None
+            or not self._policy.get_current_code()
+        ):
             raise ValueError("No generated policy to save.")
-        meta = {**self.capabilities(), "mixed": self._caps["unstack"] == "on",
-                "task": self.task_config, "policy_sha256": self._policy.policy_sha256}
+        meta = {
+            **self.capabilities(),
+            "mixed": self._caps["unstack"] == "on",
+            "task": self.task_config,
+            "policy_sha256": self._policy.policy_sha256,
+        }
         if self._last_run is not None:
             meta["seed"] = self._last_run.seed
         path = write_archive(name, self._policy.get_current_code(), meta=meta, overwrite=False)

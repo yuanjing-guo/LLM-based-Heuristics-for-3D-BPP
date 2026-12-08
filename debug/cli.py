@@ -1,9 +1,8 @@
 # debug/cli.py
 import importlib
-from typing import Dict, Type
 
-from core.runner import run_episode, format_run_banner
 from core.registry import build_registry, public_names, reserved_name, resolve_policy
+from core.runner import format_run_banner, run_episode_once
 from debug.storage import write_archive
 
 
@@ -27,7 +26,7 @@ def _resolve_start(name: str) -> str:
     return name
 
 
-def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[str, Type]):
+def run_debug_loop(args, registry: dict[str, type], handcrafted_registry: dict[str, type]):
     """
     Command-based debug loop.
     - registry: runtime registry (handcrafted + archives)
@@ -89,21 +88,26 @@ def run_debug_loop(args, registry: Dict[str, Type], handcrafted_registry: Dict[s
                     no_video=args.no_video,
                 )
             )
-            util = run_episode(
+            result = run_episode_once(
                 heuristic,
                 max_steps=args.max_steps,
                 seed=args.seed,
                 save_video=(not args.no_video),
-                soft=args.soft,
+                physics_mode="soft" if args.soft else "rigid",
                 expose_physics_obs=(not args.no_physics_obs),
                 video_dir="video",
             )
-            print(f"[Result] util={util:.4f}")
+            print(
+                f"[Result] term={result.term} util={result.util:.4f} "
+                f"boxes={result.n_boxes} error={result.error or 'none'}"
+            )
             continue
 
         if cmd == "gen":
             if not hasattr(heuristic, "regenerate"):
-                print("[Debug] current heuristic has no regenerate(). Use start 0 to switch to llm_based.")
+                print(
+                    "[Debug] current heuristic has no regenerate(). Use start 0 to switch to llm_based."
+                )
                 continue
             if not rest:
                 print("Usage: gen <feedback>")

@@ -1,4 +1,5 @@
 """Regression coverage for policy discovery, the interactive CLI and local web demo."""
+
 import json
 import os
 import shutil
@@ -52,11 +53,15 @@ def test_history_is_explicit_only(monkeypatch, capsys):
     assert {"destacking_on", "destacking_off", "llm_mixed", "first_fit"} <= names
     active = registry.build_registry()
     assert registry.HISTORICAL.keys().isdisjoint(names | active.keys())
-    assert not set(imported) & {"heuristics.llm_archives." + m for m in registry.HISTORICAL.values()}
+    assert not set(imported) & {
+        "heuristics.llm_archives." + m for m in registry.HISTORICAL.values()
+    }
     for name in registry.HISTORICAL:
         assert registry.resolve_policy(name, active).name == name
         assert registry.reserved_name(name, active)
-    assert evaluate.select_policies("failed_one_fixed", "rigid", active)[0].name == "failed_one_fixed"
+    assert (
+        evaluate.select_policies("failed_one_fixed", "rigid", active)[0].name == "failed_one_fixed"
+    )
     commands = iter(["start dumb", "list", "quit"])
     monkeypatch.setattr("builtins.input", lambda _: next(commands))
     run_debug_loop(run.parse_args(["--debug", "--debug_start", "test"]), active, registry.BUILTINS)
@@ -119,7 +124,10 @@ def test_live_fallback_is_visible_and_unscored(client, monkeypatch):
     monkeypatch.delenv("LLM_API_URL", raising=False)
     assert client.post("/api/caps/source/live").json()["policy"] == "llm_based"
     assert client.post("/api/caps/unstack/on").json()["policy"] == "llm_mixed"
-    assert client.post("/api/gen", data={"feedback": "Prefer hard supports."}).json()["status"] == "queued"
+    assert (
+        client.post("/api/gen", data={"feedback": "Prefer hard supports."}).json()["status"]
+        == "queued"
+    )
     row = client.post("/api/eval?video=false&max_steps=1").json()
     assert row["fallback_reason"] == "missing_api_key" and not row["scored"]
     assert row["requested_policy"] == "llm_mixed" and row["actual_policy"] == "destacking_on"
@@ -136,7 +144,9 @@ def test_web_cli_and_batch_agree(client, unstack, buffer, slots, monkeypatch, ca
     assert web_row["video"] is None and web_row["util"] > 0
     assert (web_row["removals"] > 0) == (unstack == "on")
     options = ["--soft", "--buffer_size", str(slots), "--max_steps", "8"]
-    evaluate.main([*options, "--heuristics", policy, "--seeds", "17", "--report_dir", str(tmp_path)])
+    evaluate.main(
+        [*options, "--heuristics", policy, "--seeds", "17", "--report_dir", str(tmp_path)]
+    )
     batch_row = json.loads(next(tmp_path.glob("*.jsonl")).read_text())
     for key in ("seed", "actual_policy", "term", "scored", "util", "n_boxes", "steps", "removals"):
         assert web_row[key] == batch_row[key]
@@ -154,7 +164,9 @@ def test_web_cli_and_batch_agree(client, unstack, buffer, slots, monkeypatch, ca
     assert TaskConfig.buffer_size == 1
 
 
-@pytest.mark.skipif(os.getenv("DEMO_BROWSER_TEST") != "1", reason="Requires Chrome and a display for MuJoCo")
+@pytest.mark.skipif(
+    os.getenv("DEMO_BROWSER_TEST") != "1", reason="Requires Chrome and a display for MuJoCo"
+)
 def test_browser_runs_and_replays_real_episode(web):
     import uvicorn
     from playwright.sync_api import expect, sync_playwright
@@ -183,7 +195,9 @@ def test_browser_runs_and_replays_real_episode(web):
                 expect(page.locator("#policy")).to_have_text("destacking_on")
                 page.locator("#steps").fill("8")
                 page.locator("#run").click()
-                expect(page.locator("#result")).to_contain_text("Scored · destacking_on · soft", timeout=60000)
+                expect(page.locator("#result")).to_contain_text(
+                    "Scored · destacking_on · soft", timeout=60000
+                )
                 expect(page.locator("#removals")).to_have_text("2")
                 page.wait_for_function("document.querySelector('#player').readyState >= 2")
                 expect(page.locator("#caption")).to_contain_text("Last episode")
@@ -193,10 +207,17 @@ def test_browser_runs_and_replays_real_episode(web):
                 page.get_by_role("button", name="Off", exact=True).click()
                 expect(page.locator("#policy")).to_have_text("destacking_off")
                 page.locator("#run").click()
-                expect(page.locator("#result")).to_contain_text("Scored · destacking_off", timeout=30000)
+                expect(page.locator("#result")).to_contain_text(
+                    "Scored · destacking_off", timeout=30000
+                )
                 expect(page.locator("#player")).to_be_hidden()
                 assert not errors
                 browser.close()
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+
+
+def test_web_reports_current_protocol(client):
+    assert client.get("/api/caps").json()["protocol"] == "pallet-v2"
+    assert "dark boxes" in client.get("/").text

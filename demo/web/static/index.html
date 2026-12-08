@@ -104,7 +104,7 @@
 </div></header>
 <main class="wrap">
   <h1>Physics-aware palletization</h1>
-  <p class="sub">Compare placement and removal decisions in MuJoCo with a repeatable box arrival order.</p>
+  <p class="sub">Compare placement and removal decisions in MuJoCo with a repeatable box arrival order. In soft mode, dark boxes have lower contact compliance than light boxes.</p>
   <div class="layout">
     <aside>
       <fieldset class="panel controls" id="controls" disabled>
@@ -261,7 +261,7 @@
       byId("removals").textContent = row.removals;
       byId("count").textContent = row.steps;
       const label = row.scored ? "Scored" : "Unscored · " + (row.fallback_reason || row.term);
-      byId("result").textContent = [label, row.actual_policy, row.settings.physics,
+      byId("result").textContent = [label, row.protocol, row.actual_policy, row.settings.physics,
         row.settings.buffer_size + " visible", "seed " + row.seed, row.term].join(" · ");
       lastVideo = row.video;
       byId("empty").textContent = "Video was off for this episode. Select a saved recording to replay it.";

@@ -33,7 +33,7 @@ jobs:
           xvfb-run -a python -m pytest -q tests/test_demo.py
       - name: Compare an archived policy with a handcrafted baseline
         run: |
-          python evaluate.py --heuristics first_fit,before_training --seeds 17 --report_dir "$RUNNER_TEMP/packing"
+          python evaluate.py --heuristics first_fit,before_training_v2 --seeds 17 --report_dir "$RUNNER_TEMP/packing"
           cat "$RUNNER_TEMP"/packing/*.jsonl
       - name: Verify the release entry points and paired rollouts
         run: |
@@ -88,10 +88,10 @@ jobs:
         run: |
           case "$SUITE" in
             rigid)
-              policies=best_fit,before_training,worker_guidance,expert_guidance,expert_guidance_2,expert_guidance_3
+              policies=best_fit,before_training_v2,worker_guidance_v2,expert_guidance_v2,expert_guidance_2_v2,expert_guidance_3_v2
               options=(--rounds 5) ;;
             soft)
-              policies=before_training_soft,worker_guidance_simple_soft,worker_guidance_specific_soft,expert_guidance_soft
+              policies=before_training_soft_v2,worker_guidance_simple_soft_v2,worker_guidance_specific_soft_v2,expert_guidance_soft_v2
               options=(--soft --rounds 5) ;;
             online|sensitivity)
               policies=destacking_off,destacking_on
@@ -113,9 +113,12 @@ jobs:
           import json
           from pathlib import Path
 
-          for path in Path("results").glob("*.jsonl"):
+          paths = list(Path("results").glob("*.jsonl"))
+          assert len(paths) == 1
+          for path in paths:
               for line in path.read_text().splitlines():
                   row = json.loads(line)
+                  assert row["protocol"] == "pallet-v2" and row["scored"]
                   fields = ("seed", "requested_policy", "actual_policy", "scored", "util", "n_boxes",
                             "removals", "term", "steps", "error", "fallback_reason")
                   print("TRIAL", json.dumps({key: row[key] for key in fields}))

@@ -1,4 +1,5 @@
 """Run one packing episode or start the interactive policy editor."""
+
 import argparse
 
 from core.context import add_task_args, read_task, task_scope
@@ -10,13 +11,19 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--heuristic", help="Registered name or trusted module:Class.")
-    mode.add_argument("--list", action="store_true", help="List current policies. Historical names remain runnable explicitly.")
+    mode.add_argument(
+        "--list",
+        action="store_true",
+        help="List current policies. Historical names remain runnable explicitly.",
+    )
     mode.add_argument("--debug", action="store_true", help="Start interactive policy editing.")
     parser.add_argument("--debug_start", help="Initial policy name, or 0 for live generation.")
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--soft", action="store_true", help="Use soft contacts.")
-    parser.add_argument("--no_physics_obs", action="store_true", help="Zero the extra contact fields.")
+    parser.add_argument(
+        "--no_physics_obs", action="store_true", help="Zero the extra contact fields."
+    )
     parser.add_argument("--no_video", action="store_true")
     add_task_args(parser)
     args = parser.parse_args(argv)
@@ -33,6 +40,10 @@ def main(argv=None):
         task = read_task(args)
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
+    if not args.list:
+        print(
+            f"[Task] visible={task['buffer_size']} boxes={sum(b['count'] for b in task['boxes'])}"
+        )
     with task_scope(task):
         _run(args)
 
@@ -57,11 +68,18 @@ def _run(args):
         policy = resolve_policy(args.heuristic, registry)()
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    print(format_run_banner(policy.name, args.seed, args.max_steps, args.soft,
-                            args.no_physics_obs, args.no_video))
+    print(
+        format_run_banner(
+            policy.name, args.seed, args.max_steps, args.soft, args.no_physics_obs, args.no_video
+        )
+    )
     util = run_episode(
-        policy, max_steps=args.max_steps, seed=args.seed, save_video=not args.no_video,
-        soft=args.soft, expose_physics_obs=not args.no_physics_obs,
+        policy,
+        max_steps=args.max_steps,
+        seed=args.seed,
+        save_video=not args.no_video,
+        soft=args.soft,
+        expose_physics_obs=not args.no_physics_obs,
     )
     print(f"[Result] util={util:.6f}")
 

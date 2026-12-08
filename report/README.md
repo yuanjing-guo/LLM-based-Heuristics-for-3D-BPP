@@ -1,4 +1,10 @@
-# Exploratory runs and historical archive
+# Experiment versions
+
+**Current simulation · `pallet-v2`.** See the [presentation protocol](../README.md#presentation-protocol). The current implementation changes contact response, stationary staging, pose checks, admissible actions and exhaustion handling. Use the same protocol and seed set for paired comparisons.
+
+## Historical archive · [880f827](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/tree/880f827)
+
+All numbers and reproduction commands below refer to the historical checkout.
 
 For the 100-seed evaluation, see the [held-out benchmark](benchmark.md) and [episode CSV](benchmark.csv). The 234 exploratory episodes below informed the choice of comparisons and are excluded from that benchmark.
 

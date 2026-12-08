@@ -1,11 +1,9 @@
 # debug/storage.py
-import os
 import json
+import os
 import re
-from textwrap import indent
 from datetime import datetime
-from typing import Dict, Optional
-
+from textwrap import indent
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -27,7 +25,7 @@ def manifest_path() -> str:
     return os.path.join(archive_dir(), "_manifest.json")
 
 
-def write_archive(name: str, code: str, meta: Optional[Dict] = None, overwrite: bool = False) -> str:
+def write_archive(name: str, code: str, meta: dict | None = None, overwrite: bool = False) -> str:
     """
     Write a standard heuristic plugin to heuristics/llm_archives/<name>.py
     The output is directly runnable in non-debug mode (importable BaseHeuristic subclass).
@@ -47,6 +45,7 @@ def write_archive(name: str, code: str, meta: Optional[Dict] = None, overwrite: 
     mixed = bool((meta or {}).get("mixed"))
     template = f"""import numpy as np
 from heuristics.base import BaseHeuristic
+from heuristics.feasibility import NoFeasiblePlacement
 
 
 class ArchivedHeuristic(BaseHeuristic):
@@ -64,6 +63,8 @@ class ArchivedHeuristic(BaseHeuristic):
 
     def __call__(self, obs):
         action = self._policy(self, obs)
+        if action is None:
+            raise NoFeasiblePlacement
         return np.asarray(action) if self.mixed else self.encode_action_logits(*action)
 """
     with open(out_path, "w" if overwrite else "x", encoding="utf-8") as f:

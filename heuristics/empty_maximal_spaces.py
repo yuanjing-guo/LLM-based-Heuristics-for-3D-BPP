@@ -1,6 +1,8 @@
 # heuristics/ems_online.py
 import numpy as np
+
 from heuristics.base import BaseHeuristic
+from heuristics.feasibility import NoFeasiblePlacement
 
 
 class EmptyMaximalSpace(BaseHeuristic):
@@ -23,12 +25,10 @@ class EmptyMaximalSpace(BaseHeuristic):
 
         # scoring weights (tune if needed)
         self.w_fill = 1.0
-        self.w_low = 0.10      # prefer lower z
-        self.w_flat = 0.05     # prefer larger footprint usage (top-loading friendly)
+        self.w_low = 0.10  # prefer lower z
+        self.w_flat = 0.05  # prefer larger footprint usage (top-loading friendly)
 
-    # --------------------------------------------------
     # EMS init / reset
-    # --------------------------------------------------
     def _reset_ems(self, pallet: np.ndarray):
         X, Y, H = pallet.shape
         self._last_container_shape = (X, Y, H)
@@ -45,9 +45,7 @@ class EmptyMaximalSpace(BaseHeuristic):
         if not (pallet > 0).any():
             self._reset_ems(pallet)
 
-    # --------------------------------------------------
     # Geometry helpers
-    # --------------------------------------------------
     @staticmethod
     def _intersect_3d(a, b):
         """Check strict overlap between two axis-aligned 3D boxes."""
@@ -55,9 +53,12 @@ class EmptyMaximalSpace(BaseHeuristic):
         bx, by, bz, bdx, bdy, bdz = b
 
         return (
-            ax < bx + bdx and ax + adx > bx and
-            ay < by + bdy and ay + ady > by and
-            az < bz + bdz and az + adz > bz
+            ax < bx + bdx
+            and ax + adx > bx
+            and ay < by + bdy
+            and ay + ady > by
+            and az < bz + bdz
+            and az + adz > bz
         )
 
     @staticmethod
@@ -124,10 +125,12 @@ class EmptyMaximalSpace(BaseHeuristic):
                     continue
                 bx, by, bz, bdx, bdy, bdz = b
                 if (
-                    ax >= bx and ay >= by and az >= bz and
-                    ax + adx <= bx + bdx and
-                    ay + ady <= by + bdy and
-                    az + adz <= bz + bdz
+                    ax >= bx
+                    and ay >= by
+                    and az >= bz
+                    and ax + adx <= bx + bdx
+                    and ay + ady <= by + bdy
+                    and az + adz <= bz + bdz
                 ):
                     contained = True
                     break
@@ -156,9 +159,7 @@ class EmptyMaximalSpace(BaseHeuristic):
         new_list.sort(key=lambda e: (e[2], e[0], e[1]))
         self.ems_list = new_list
 
-    # --------------------------------------------------
     # Main heuristic
-    # --------------------------------------------------
     def __call__(self, obs: dict) -> np.ndarray:
         pallet = obs["pallet_obs_density"]
         Kb = self.N  # visible items (IPS)
@@ -166,13 +167,11 @@ class EmptyMaximalSpace(BaseHeuristic):
         # init/reset EMS if needed
         self._maybe_reset(pallet)
 
-        best_choice = None   # (slot, rot_id, x, y, z, dx, dy, dz)
+        best_choice = None  # (slot, rot_id, x, y, z, dx, dy, dz)
         best_score = None
 
-        # --------------------------------------------------
         # Search all EMS and all boxes/rotations
-        # --------------------------------------------------
-        for (ex, ey, ez, edx, edy, edz) in self.ems_list:
+        for ex, ey, ez, edx, edy, edz in self.ems_list:
             # top-loading: only consider placements at the EMS floor height ez
             z = ez
 
@@ -191,15 +190,16 @@ class EmptyMaximalSpace(BaseHeuristic):
 
                     if not self.feasibility.is_feasible(
                         pallet_obs=pallet,
-                        x=ex, y=ey,
-                        dx=dx, dy=dy, dz=dz,
+                        x=ex,
+                        y=ey,
+                        dx=dx,
+                        dy=dy,
+                        dz=dz,
                         z=z,
                     ):
                         continue
 
-                    # --------------------------------
                     # True EMS scoring (bigger is better)
-                    # --------------------------------
                     # volume fill inside EMS
                     fill3d = (dx * dy * dz) / (edx * edy * edz)
 
@@ -209,21 +209,14 @@ class EmptyMaximalSpace(BaseHeuristic):
                     # top-loading-friendly: prefer using footprint (reduces fragmentation on surface)
                     fill2d = (dx * dy) / (edx * edy)
 
-                    score = (
-                        self.w_fill * fill3d +
-                        self.w_low * low +
-                        self.w_flat * fill2d
-                    )
+                    score = self.w_fill * fill3d + self.w_low * low + self.w_flat * fill2d
 
                     if best_score is None or score > best_score:
                         best_score = score
                         best_choice = (slot, rot_id, ex, ey, z, dx, dy, dz)
 
-        # --------------------------------------------------
-        # Failure fallback
-        # --------------------------------------------------
         if best_choice is None:
-            return self.encode_action_logits(0, 0, 0, 0)
+            raise NoFeasiblePlacement
 
         slot, rot_id, x, y, z, dx, dy, dz = best_choice
 

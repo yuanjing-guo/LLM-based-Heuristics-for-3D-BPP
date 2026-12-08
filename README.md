@@ -3,13 +3,11 @@
 [![Evaluation tests](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/tests.yml/badge.svg)](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/tests.yml)
 [![Docker simulation](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/docker.yml/badge.svg)](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/docker.yml)
 
-**Can a packing policy recover from a poor early placement when it sees only the next box?** This project tests that question in MuJoCo. A second experiment compares Best Fit with archived LLM policies revised through human feedback.
+Evaluate human-guided packing heuristics on a fixed pallet in MuJoCo and robosuite. The simulator places rigid boxes directly at grid targets, steps the contact dynamics and scores retained volume. Online policies can remove exposed boxes and return them to the queue.
 
-[Benchmark report](report/benchmark.md) · [4,200 episodes](report/benchmark.csv) · [Team presentation](slides/LLM-based-Heuristics-for-3D-BPP.pptx) · [Pilot and logs](report/README.md)
+[Presentation](slides/LLM-based-Heuristics-for-3D-BPP.pptx) · [Simulation](env.py) · [Policy API](heuristics/base.py) · [Experiment records](report/README.md)
 
-![Synchronized MuJoCo replay of Best Fit, placement only and placement with removal](assets/comparison.gif)
-
-*D2, soft contact, one visible box, seed 717940639. Each frame represents one decision. Both archived policies retained 30 boxes. Allowing removal took 64 actions instead of 30. Best Fit stopped after an unstable placement. This replay is separate from the benchmark.*
+**Protocol `pallet-v2`** separates corrected [soft](heuristics/soft_policies.py) and [rigid](heuristics/rigid_policies.py) policies from [original generations](heuristics/llm_archives/). The [4,200 historical episodes](report/benchmark.md) and [replay](assets/comparison.gif) belong to [880f827](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/tree/880f827). Use that revision for historical reproduction.
 
 ## Run offline
 
@@ -23,51 +21,47 @@ docker compose run --rm benchmark
 ```
 
 - Open [the local demo](http://127.0.0.1:8000) to switch contact models, change the visible buffer and replay episodes. Stop it with `docker compose down`.
-- `simulation` records one episode under `video/`. The demo writes to `video_demo/`. `benchmark` compares removal off/on for seven paired seeds on the simulator defaults. Use an explicit task below for the presentation datasets.
+- `simulation` records one episode under `video/`. The demo writes to `video_demo/`. `benchmark` compares removal off/on for seven paired seeds on D1 with one visible box. The CLI accepts all three presentation tasks.
 - For native Python 3.10, install `requirements.txt` or `requirements-demo.txt` in a fresh environment. On headless Linux use `PYNPUT_BACKEND=dummy MUJOCO_GL=glx xvfb-run -a python run.py --list`. See [CI](.github/workflows/tests.yml) for system packages.
 
-## What changes between policies?
+## Presentation protocol
 
-| Experiment | Visible boxes | Comparison |
-| --- | ---: | --- |
-| Rigid contact | 5 | Best Fit, initial generated policy, worker guidance and three expert revisions |
-| Soft contact | 5 | Initial policy, two worker prompts and expert guidance |
-| Online soft contact | 1 | Identical candidate ranking with removal disabled or enabled |
+| Experiment | Visible | Seeds per task | Policies |
+|---|---:|---:|---|
+| Rigid | 5 | 5 | Best Fit, initial, worker, three expert revisions |
+| Soft | 5 | 5 | Initial, simple worker, specific worker, strict expert |
+| Online soft | 1 | 7 | Matched placement ranking with removal off/on |
 
-A human reviews simulated failures and revises the generation prompt. The [archived policies](heuristics/llm_archives/) run locally on each observation. The [online policy](heuristics/llm_archives/worked1.py) can remove an exposed box to free a supporting position. Removed boxes return to the queue after a cooldown.
-
-## Results on 100 held-out seeds
-
-- **Rigid contact.** The second expert revision averaged **69.70%** utilization versus **66.12%** for Best Fit. The paired difference was **+3.58 percentage points** (95% CI +2.88 to +4.31).
-- **Soft contact.** Simple worker guidance improved mean utilization from **59.11% to 64.16%** and reduced unstable endings from 80 to 46 in 300 episodes per policy.
-- **Online removal.** Mean utilization rose by **1.65 percentage points** (95% CI +0.45 to +2.88). Mean action count rose from 29.42 to 69.59. The experiment measures occupancy and rehandling, with no physical robot timing.
-
-![Mean utilization by dataset and policy with 95% bootstrap intervals](assets/benchmark.svg)
-
-[Paired comparisons, removal costs and statistical tests](report/benchmark.md) · [Rerun all 34 batches](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/actions/workflows/benchmark.yml)
+- [D1](configs/dataset1.json), [D2](configs/dataset2.json) and [D3](configs/dataset3.json) contain 40, 40 and 60 boxes. The 25 × 25 × 20 grid uses 1 cm cells. D1 requests 112% of capacity.
+- A placement needs at least 80% support at the highest footprint layer. The expert requires a horizontal orientation, hard floor boxes, complete hard support above the floor and no repeated footprint. Dark boxes have softness ≤ 0.5.
+- [Contact model](envs/contact.py) uses a 10 ms rigid time constant. Soft mode uses (10 + 25 × softness) ms, with damping ratio 1. This models contact compliance in rigid bodies. The task labels have no measured material calibration.
+- After each action, every retained pose must stay within 1 cm and 10° of its target for 80 steps of 2 ms. Occupancy counts committed grid cells. A failed placement adds no volume.
+- `no_placement` means no geometric placement or permitted removal remains. `policy_exhausted` means a policy stopped despite available actions. Both score retained volume. Invalid actions, execution errors and model fallbacks are excluded and fail the batch.
+- Removal requires vertical clearance. The same ID returns after five ticks when a slot opens. The scheduler skips idle ticks at the end of the stream. Robot trajectories and handling time are outside this model.
 
 ## Run a paired experiment
 
 ```bash
 docker compose run --rm benchmark python evaluate.py \
-  --task configs/dataset1.json --buffer_size 1 --soft \
-  --heuristics destacking_off,destacking_on \
-  --rounds 7 --seed 42 --workers 2 --max_steps 200 --report_dir results/online
+  --task configs/dataset3.json --soft \
+  --heuristics before_training_soft_v2,worker_guidance_simple_soft_v2,worker_guidance_specific_soft_v2,expert_guidance_soft_v2 \
+  --rounds 5 --seed 42 --workers 2 --max_steps 200 --report_dir results/soft
 ```
 
-- For a larger run, change to `--rounds 1000 --workers 8`. Two policies give 2,000 episodes. For exact replay, replace `--rounds 7 --seed 42` with `--seeds 478163327 107420369`.
-- Each batch writes one JSONL checkpoint and a text summary. To resume, repeat the command with `--resume results/online/<actual-file>.jsonl`. Keep the code, task, policies, seeds and physics settings fixed.
-- The [analysis guide](report/benchmark.md#reproduce) covers CSV validation, plotting and replay. The [pilot archive](report/README.md) preserves the original 234 exploratory outcomes.
+- For a larger run, change to `--rounds 1000 --workers 8`. Four policies give 4,000 episodes. For exact replay, replace `--rounds 5 --seed 42` with `--seeds 478163327 107420369`.
+- Each batch writes one JSONL checkpoint and a text summary. To resume, repeat the command with `--resume results/soft/<actual-file>.jsonl`. Keep the code, task, policies, seeds and physics settings fixed.
+- [Evaluation tests](.github/workflows/tests.yml) includes the presentation matrix and sensitivity check on manual dispatch. The separate [100-seed workflow](.github/workflows/benchmark.yml) validates paired records and writes current figures and CSV under `results/pallet-v2/`.
+- Run `python -m pytest -q tests` with pytest installed. The [CI setup](.github/workflows/tests.yml) covers optional browser playback.
 
 ## Bring a task or policy
 
 1. Copy a [task](configs/dataset1.json) and change counts or physical properties. Sizes are **half-extents in metres**. Full dimensions must align with the 1 cm grid. The CLI overrides the JSON buffer size.
-2. Implement [BaseHeuristic](heuristics/base.py) in a trusted, importable module with a unique `name`. Start from [First Fit](heuristics/first_fit.py). Return `(slot, rotation, x, y)` for placement or use the [mixed environment](envs/mixed_env.py) for removal.
+2. Implement [BaseHeuristic](heuristics/base.py) in a trusted, importable module with a unique `name`. Start from [First Fit](heuristics/first_fit.py). Use int32 `[0, slot, rotation, x, y]` for PLACE and `[1, pallet_index, 0, 0, 0]` for [REMOVE](envs/mixed_env.py) with `mixed = True`. Four placement indices and archived logits remain supported. Raise `NoFeasiblePlacement` on exhaustion. Generated functions return `None` instead.
 3. Pass the class directly. Compose mounts the checkout, so edits to Python and JSON need no image rebuild.
 
 ```bash
 docker compose run --rm benchmark python evaluate.py \
-  --task configs/dataset2.json --heuristics heuristics.first_fit:FirstFit,expert_guidance \
+  --task configs/dataset2.json --heuristics heuristics.first_fit:FirstFit,expert_guidance_v2 \
   --seeds 11 19 --workers 2
 ```
 

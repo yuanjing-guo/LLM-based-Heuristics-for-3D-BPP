@@ -1,8 +1,8 @@
 """Policy names shared by the single-episode, debug and evaluation entry points."""
+
 import importlib
 import inspect
 import pkgutil
-from typing import Dict, Type
 
 from heuristics.base import BaseHeuristic
 from heuristics.best_fit import BestFit
@@ -15,13 +15,24 @@ from heuristics.floor_building_buffer import FloorBuildingBuffer
 from heuristics.floor_building_buffer_rule_physics import FloorBuildingBufferRulePhysics
 from heuristics.largest_volume_lowest_z import LargestVolumeLowestZ
 from heuristics.llm_entry import LLMBasedHeuristic, MixedLLMHeuristic
+from heuristics.rigid_policies import RIGID
+from heuristics.soft_policies import SOFT
 
-Registry = Dict[str, Type[BaseHeuristic]]
+Registry = dict[str, type[BaseHeuristic]]
 BASELINES = (
-    FirstFit, BestFit, CornerPoint, ExtremePoint, EmptyMaximalSpace, FloorBuilding,
-    FloorBuildingBuffer, FloorBuildingBufferRulePhysics, LargestVolumeLowestZ,
+    FirstFit,
+    BestFit,
+    CornerPoint,
+    ExtremePoint,
+    EmptyMaximalSpace,
+    FloorBuilding,
+    FloorBuildingBuffer,
+    FloorBuildingBufferRulePhysics,
+    LargestVolumeLowestZ,
 )
-BUILTINS = {cls.name: cls for cls in (*BASELINES, LLMBasedHeuristic, MixedLLMHeuristic)}
+BUILTINS = {
+    cls.name: cls for cls in (*BASELINES, *RIGID, *SOFT, LLMBasedHeuristic, MixedLLMHeuristic)
+}
 # Keep the original CLI spellings out of benchmark sweeps.
 ALIASES = {
     "expert_guidance2": "expert_guidance_2",
@@ -37,24 +48,25 @@ HISTORICAL = {
     "my_best_v1": "my_best_v1",
     "my_best_heuristic_no_physics": "my_best_heuristic_no_physics",
 }
-ARCHIVE_SUITES = {
-    "rigid": ("before_training", "worker_guidance", "expert_guidance",
-              "expert_guidance_2", "expert_guidance_3"),
-    "soft": ("before_training_soft", "worker_guidance_simple_soft",
-             "worker_guidance_specific_soft", "expert_guidance_soft"),
-}
+SUITES = {"rigid": RIGID, "soft": SOFT}
 
 
 def benchmark_names(physics_mode: str):
     """Exclude scratch archives and policies that require a live API request."""
-    return [*(cls.name for cls in BASELINES), *ARCHIVE_SUITES[physics_mode],
-            "destacking_off", "destacking_on"]
+    return [
+        *(cls.name for cls in (*BASELINES, *SUITES[physics_mode])),
+        "destacking_off",
+        "destacking_on",
+    ]
 
 
 def _archive_classes(module):
     for obj in vars(module).values():
-        if (inspect.isclass(obj) and obj.__module__ == module.__name__
-                and issubclass(obj, BaseHeuristic)):
+        if (
+            inspect.isclass(obj)
+            and obj.__module__ == module.__name__
+            and issubclass(obj, BaseHeuristic)
+        ):
             yield obj
 
 
@@ -106,12 +118,18 @@ def resolve_policy(spec, registry):
                 return cls
         raise ValueError(f"Missing historical policy {spec!r}")
     if ":" not in spec:
-        raise ValueError(f"Unknown heuristic {spec!r}. Available: {public_names(registry)} or module:Class")
+        raise ValueError(
+            f"Unknown heuristic {spec!r}. Available: {public_names(registry)} or module:Class"
+        )
     module, _, name = spec.partition(":")
     try:
         cls = getattr(importlib.import_module(module), name)
     except (ImportError, AttributeError) as exc:
         raise ValueError(f"Cannot import policy {spec!r}: {exc}") from exc
-    if not inspect.isclass(cls) or not issubclass(cls, BaseHeuristic) or cls.name == BaseHeuristic.name:
+    if (
+        not inspect.isclass(cls)
+        or not issubclass(cls, BaseHeuristic)
+        or cls.name == BaseHeuristic.name
+    ):
         raise ValueError(f"{spec} must be a named BaseHeuristic subclass")
     return cls

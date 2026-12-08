@@ -1,10 +1,12 @@
 """Generate once per task context and reuse the policy across episode seeds."""
+
 import hashlib
 import os
 
 import numpy as np
 
 from heuristics.base import BaseHeuristic
+from heuristics.feasibility import NoFeasiblePlacement
 from heuristics.floor_building import FloorBuilding
 from heuristics.llm_based.llm_based_function import generate_heuristic
 from heuristics.llm_based.llm_interface import is_ollama
@@ -69,7 +71,10 @@ class LLMBasedHeuristic(BaseHeuristic):
             return self._fallback(obs)
         if self._policy is None:
             raise RuntimeError("Call prepare with the current episode context before inference")
-        return self._encode(self._policy(self, obs))
+        action = self._policy(self, obs)
+        if action is None:
+            raise NoFeasiblePlacement
+        return self._encode(action)
 
     def _encode(self, action):
         return self.encode_action_logits(*action)
@@ -84,8 +89,13 @@ class LLMBasedHeuristic(BaseHeuristic):
             return self._use_fallback("missing_api_key")
         try:
             code = generate_heuristic(
-                self.api_url, self.api_key, self.model, self.current_code, feedback,
-                list(self._feedback_history), run_context=self._context,
+                self.api_url,
+                self.api_key,
+                self.model,
+                self.current_code,
+                feedback,
+                list(self._feedback_history),
+                run_context=self._context,
             )
             if not code:
                 return self._use_fallback("generation_failed")

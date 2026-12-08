@@ -4,6 +4,8 @@
 !requirements-demo.txt
 !run.py
 !evaluate.py
+!configs/
+!configs/*.json
 !env.py
 !core/
 !core/**/*.py

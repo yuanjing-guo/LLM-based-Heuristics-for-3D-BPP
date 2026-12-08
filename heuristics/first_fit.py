@@ -1,6 +1,8 @@
 # heuristics/first_fit.py
 import numpy as np
+
 from heuristics.base import BaseHeuristic
+from heuristics.feasibility import NoFeasiblePlacement
 
 
 class FirstFit(BaseHeuristic):
@@ -18,9 +20,7 @@ class FirstFit(BaseHeuristic):
     def __init__(self):
         super().__init__()
 
-    # --------------------------------------------------
     # Candidate position generation (top-loading)
-    # --------------------------------------------------
     def extract_candidates(self, pallet: np.ndarray):
         """
         Generate candidate placement positions from heightmap.
@@ -56,16 +56,14 @@ class FirstFit(BaseHeuristic):
         candidates.sort(key=lambda c: (c[0], c[1], c[2]))
         return candidates
 
-    # --------------------------------------------------
     # First-Fit placement
-    # --------------------------------------------------
     def __call__(self, obs: dict) -> np.ndarray:
         pallet = obs["pallet_obs_density"]
         Kb = self.N  # visible items
 
         candidates = self.extract_candidates(pallet)
 
-        for (z, x, y, dx_max, dy_max) in candidates:
+        for z, x, y, dx_max, dy_max in candidates:
             for slot in range(Kb):
                 if self.slot_is_empty(obs, slot):
                     continue
@@ -81,15 +79,16 @@ class FirstFit(BaseHeuristic):
 
                     if not self.feasibility.is_feasible(
                         pallet_obs=pallet,
-                        x=x, y=y,
-                        dx=dx, dy=dy, dz=dz,
+                        x=x,
+                        y=y,
+                        dx=dx,
+                        dy=dy,
+                        dz=dz,
                         z=z,
                     ):
                         continue
 
-                    # -------------------------------
                     # First-Fit: accept immediately
-                    # -------------------------------
                     return self.encode_action_logits(
                         box_slot=slot,
                         rot_id=rot_id,
@@ -97,7 +96,4 @@ class FirstFit(BaseHeuristic):
                         y=y,
                     )
 
-        # --------------------------------------------------
-        # Failure fallback
-        # --------------------------------------------------
-        return self.encode_action_logits(0, 0, 0, 0)
+        raise NoFeasiblePlacement

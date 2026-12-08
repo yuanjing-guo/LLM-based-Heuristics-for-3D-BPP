@@ -1,4 +1,5 @@
 """Single-user local FastAPI demo. Run with one worker on 127.0.0.1."""
+
 import asyncio
 import logging
 from collections import deque
@@ -7,12 +8,16 @@ from pathlib import Path
 from threading import Lock
 
 from fastapi import FastAPI, Form, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from demo.runner import DemoSession
-
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOGGER = logging.getLogger(__name__)
@@ -78,8 +83,7 @@ def create_app(video_dir="video_demo"):
             return {"ok": True, "status": status}
 
     @app.post("/api/eval")
-    def evaluate(seed: int = Query(0, ge=0), max_steps: int = Query(200, gt=0),
-                 video: bool = True):
+    def evaluate(seed: int = Query(0, ge=0), max_steps: int = Query(200, gt=0), video: bool = True):
         with lock:
             caps = session.capabilities()
             log(f"Running {caps['policy']} · seed {seed} · limit {max_steps}")
@@ -90,6 +94,7 @@ def create_app(video_dir="video_demo"):
                 log("Episode failed. Check the server log.")
                 raise HTTPException(500, "Episode failed. Check the server log.") from exc
             row = asdict(result)
+            row["protocol"] = caps["protocol"]
             row["video"] = Path(result.video).name if result.video else None
             status = "scored" if result.scored else "unscored"
             log(f"{result.actual_policy} · {result.term} · {status} · {result.util:.2%} occupied")
@@ -111,21 +116,28 @@ def create_app(video_dir="video_demo"):
                     yield f"id: {cursor}\ndata: {message}\n\n"
                 await asyncio.sleep(0.35)
 
-        return StreamingResponse(stream(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache"})
+        return StreamingResponse(
+            stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        )
 
     @app.get("/api/videos")
     def videos():
         with lock:
-            clips = [p for p in session.video_dir.glob("*.mp4") if p.is_file() and not p.is_symlink()]
+            clips = [
+                p for p in session.video_dir.glob("*.mp4") if p.is_file() and not p.is_symlink()
+            ]
             clips.sort(key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)
             return {"videos": [p.name for p in clips]}
 
     @app.get("/video_demo/{filename}")
     def video_file(filename: str):
         path = session.video_dir / filename
-        if (path.name != filename or path.suffix != ".mp4" or path.is_symlink()
-                or not path.is_file()):
+        if (
+            path.name != filename
+            or path.suffix != ".mp4"
+            or path.is_symlink()
+            or not path.is_file()
+        ):
             raise HTTPException(404, "Recording not found.")
         return FileResponse(path, media_type="video/mp4")
 

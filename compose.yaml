@@ -34,10 +34,10 @@ services:
   simulation:
     <<: *runtime
     profiles: [cli]
-    command: ["python", "run.py", "--heuristic", "destacking_on", "--soft", "--seed", "17"]
+    command: ["python", "run.py", "--task", "configs/dataset1.json", "--buffer_size", "1", "--heuristic", "destacking_on", "--soft", "--seed", "17"]
 
   benchmark:
     <<: *runtime
     profiles: [cli]
-    command: ["python", "evaluate.py", "--heuristics", "destacking_off,destacking_on",
+    command: ["python", "evaluate.py", "--task", "configs/dataset1.json", "--buffer_size", "1", "--heuristics", "destacking_off,destacking_on",
               "--soft", "--rounds", "7", "--seed", "42", "--workers", "2"]

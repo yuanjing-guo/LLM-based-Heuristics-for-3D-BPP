@@ -1,4 +1,5 @@
 """Run paired simulations. Resume a stopped batch by repeating its arguments with --resume FILE.jsonl."""
+
 import argparse
 import hashlib
 import inspect
@@ -6,7 +7,6 @@ import json
 import multiprocessing as mp
 import random
 import secrets
-from time import perf_counter
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -14,31 +14,42 @@ from dataclasses import asdict, fields
 from datetime import datetime
 from multiprocessing.util import Finalize
 from pathlib import Path
+from time import perf_counter
 
-from core.context import add_task_args, read_task, task_scope
+from core.context import add_task_args, protocol_settings, read_task, task_scope
 from core.registry import benchmark_names, build_registry, resolve_policy
 from core.runner import EpisodeResult, make_env, run_episode_once, seed_policy
 from heuristics.llm_entry import LLMBasedHeuristic
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Example: python evaluate.py --heuristics destacking_off,destacking_on --soft "
-        "--rounds 1000 --seed 42 --workers 4. Use --heuristics my_module:MyPolicy "
-        "for a trusted importable BaseHeuristic class."))
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Example: python evaluate.py --heuristics destacking_off,destacking_on --soft "
+            "--rounds 1000 --seed 42 --workers 4. Use --heuristics my_module:MyPolicy "
+            "for a trusted importable BaseHeuristic class."
+        ),
+    )
     parser.add_argument("--heuristics", default="all", help="Comma-separated names or all.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--rounds", type=int, help="Draw this many independent episode seeds.")
     group.add_argument("--seeds", type=int, nargs="+", help="Replay explicit seeds in order.")
     parser.add_argument("--max_steps", type=int, default=200)
     parser.add_argument("--save_video", action="store_true")
-    parser.add_argument("--record_time", action="store_true", help="Record episode wall time excluding model construction.")
+    parser.add_argument(
+        "--record_time",
+        action="store_true",
+        help="Record episode wall time excluding model construction.",
+    )
     parser.add_argument("--report_dir", type=Path, default=Path("report"))
     parser.add_argument("--soft", action="store_true", help="Use soft contacts.")
     parser.add_argument("--no_physics_obs", action="store_true", help="Zero extra contact fields.")
     parser.add_argument("--workers", type=int, default=1, help="Independent simulator processes.")
     parser.add_argument("--seed", type=int, help="Reproducible root seed for --rounds.")
-    parser.add_argument("--resume", type=Path, help="Append missing trials to a matching JSONL run.")
+    parser.add_argument(
+        "--resume", type=Path, help="Append missing trials to a matching JSONL run."
+    )
     add_task_args(parser)
     args = parser.parse_args(argv)
     if args.workers < 1:
@@ -49,6 +60,8 @@ def parse_args(argv=None):
         parser.error("--rounds and --max_steps must be positive")
     if args.seeds is not None and any(seed < 0 for seed in args.seeds):
         parser.error("seeds must be nonnegative")
+    if args.seeds is not None and len(set(args.seeds)) != len(args.seeds):
+        parser.error("Provide distinct seeds for paired trials")
     if args.seeds is None:
         if args.seed is None and args.resume:
             with args.resume.open(encoding="utf-8") as stream:
@@ -62,8 +75,11 @@ def parse_args(argv=None):
 
 
 def select_policies(spec, mode, registry):
-    names = (benchmark_names(mode) if spec.strip().lower() == "all"
-             else [name.strip() for name in spec.split(",")])
+    names = (
+        benchmark_names(mode)
+        if spec.strip().lower() == "all"
+        else [name.strip() for name in spec.split(",")]
+    )
     policies = [resolve_policy(name, registry) for name in names]
     if len({policy.name for policy in policies}) != len(policies):
         raise ValueError("Each policy may appear only once, including aliases.")
@@ -77,10 +93,16 @@ def evaluate_episode(policy, seed, **options):
         # Keep execution errors visible, without turning partial progress into a score.
         term = "boundary_oob" if "[OutOfBounds]" in str(exc) else "exception"
         return EpisodeResult(
-            seed=seed, requested_policy=policy.name, actual_policy=getattr(policy, "actual_policy", policy.name),
-            util=None, n_boxes=None, steps=None, term=term,
+            seed=seed,
+            requested_policy=policy.name,
+            actual_policy=getattr(policy, "actual_policy", policy.name),
+            util=None,
+            n_boxes=None,
+            steps=None,
+            term=term,
             fallback_reason=getattr(policy, "fallback_reason", None),
-            error=f"{type(exc).__name__}: {exc}", policy_sha256=getattr(policy, "policy_sha256", None),
+            error=f"{type(exc).__name__}: {exc}",
+            policy_sha256=getattr(policy, "policy_sha256", None),
         )
 
 
@@ -107,7 +129,9 @@ class Summary:
     def write(self, stream, name):
         print(f"\n[{name}] scored={self.scored}/{self.total}", file=stream)
         for key, avg in self.means.items():
-            summary = f"mean={avg:.6f}  var={self.m2[key] / self.scored:.6f}" if self.scored else "n/a"
+            summary = (
+                f"mean={avg:.6f}  var={self.m2[key] / self.scored:.6f}" if self.scored else "n/a"
+            )
             print(f"  {key}: {summary}", file=stream)
         print(f"  term_counts: {dict(self.terms)}", file=stream)
         print(f"  fallbacks: {self.fallbacks}", file=stream)
@@ -136,7 +160,9 @@ class EpisodeWorker:
         if not self.options["save_video"]:
             key = (getattr(policy, "mixed", False), getattr(policy, "allow_removal", True))
             if key not in self.envs:
-                env = make_env(policy, self.options["physics_mode"], self.options["expose_physics_obs"])
+                env = make_env(
+                    policy, self.options["physics_mode"], self.options["expose_physics_obs"]
+                )
                 self.resources.callback(env.close)
                 self.envs[key] = env
             env = self.envs[key]
@@ -163,8 +189,12 @@ def rollouts(jobs, workers, task, options):
                 yield worker.run(job)
         return
     # Spawn avoids sharing native MuJoCo/GL state. Bound queued work independently of run size.
-    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
-                             initializer=_init_worker, initargs=(task, options)) as pool:
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=mp.get_context("spawn"),
+        initializer=_init_worker,
+        initargs=(task, options),
+    ) as pool:
         pending = deque()
         for job in jobs:
             pending.append(pool.submit(_run_job, job))
@@ -176,15 +206,39 @@ def rollouts(jobs, workers, task, options):
 
 def experiment_id(classes, args, task, options):
     """Reject resumes after changes to the task, selected policies or simulator."""
-    digest = hashlib.sha256(json.dumps(
-        [args.seeds, args.seed, task, options, [(c.__module__, c.__qualname__) for c in classes]],
-        sort_keys=True).encode())
+    digest = hashlib.sha256(
+        json.dumps(
+            [
+                args.seeds,
+                args.seed,
+                task,
+                options,
+                [(c.__module__, c.__qualname__) for c in classes],
+            ],
+            sort_keys=True,
+        ).encode()
+    )
     root = Path(__file__).resolve().parent
-    sources = [root / name for name in (
-        "env.py", "envs/mixed_env.py", "envs/scheduler.py", "helpers/task_config.py",
-        "helpers/controller.json", "heuristics/base.py", "heuristics/feasibility.py",
-        "core/context.py", "core/runner.py", "evaluate.py", "requirements.txt")]
-    for path in sources + [Path(inspect.getfile(cls)) for cls in classes]:
+    sources = [
+        root / name
+        for name in (
+            "env.py",
+            "envs/mixed_env.py",
+            "envs/scheduler.py",
+            "helpers/task_config.py",
+            "helpers/controller.json",
+            "heuristics/base.py",
+            "heuristics/feasibility.py",
+            "core/context.py",
+            "core/runner.py",
+            "evaluate.py",
+            "requirements.txt",
+        )
+    ]
+    sources.extend(sorted((root / "envs").glob("*.py")))
+    sources.extend(sorted((root / "heuristics").glob("*.py")))
+    sources.extend([root / "helpers/material.py", root / "core/registry.py"])
+    for path in dict.fromkeys(sources + [Path(inspect.getfile(cls)) for cls in classes]):
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -208,11 +262,18 @@ def read_completed(stream, run_id, seeds, results):
             break
         record = json.loads(line)
         if record.get("experiment_id") != run_id:
-            raise ValueError("Resume mismatch: check policies, seeds, task, settings and source files")
+            raise ValueError(
+                "Resume mismatch: check policies, seeds, task, settings and source files"
+            )
         row = EpisodeResult(**{key: record[key] for key in names})
         index = record["round"]
-        if (row.requested_policy not in results or type(index) is not int or not 1 <= index <= len(seeds)
-                or row.seed != seeds[index - 1] or row.scored != record["scored"]):
+        if (
+            row.requested_policy not in results
+            or type(index) is not int
+            or not 1 <= index <= len(seeds)
+            or row.seed != seeds[index - 1]
+            or row.scored != record["scored"]
+        ):
             raise ValueError("Invalid checkpoint record")
         key = (index - 1) * len(results) + policy_index[row.requested_policy]
         if completed[key]:
@@ -230,18 +291,31 @@ def main(argv=None):
         mode = "soft" if args.soft else "rigid"
         classes = select_policies(args.heuristics, mode, build_registry())
         if any(issubclass(cls, LLMBasedHeuristic) for cls in classes) and (
-                args.workers > 1 or args.resume):
-            raise ValueError("Archive live code before parallel evaluation or resume to keep one policy")
+            args.workers > 1 or args.resume
+        ):
+            raise ValueError(
+                "Archive live code before parallel evaluation or resume to keep one policy"
+            )
         if args.resume and (args.resume.suffix != ".jsonl" or not args.resume.is_file()):
             raise ValueError("--resume requires an existing JSONL file")
     except (OSError, ValueError, KeyError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    options = dict(max_steps=args.max_steps, physics_mode=mode,
-                   expose_physics_obs=not args.no_physics_obs, save_video=args.save_video)
-    run_id = experiment_id(classes, args, task, {**options, "record_time": args.record_time})
+    options = dict(
+        max_steps=args.max_steps,
+        physics_mode=mode,
+        expose_physics_obs=not args.no_physics_obs,
+        save_video=args.save_video,
+    )
+    with task_scope(task):
+        protocol = protocol_settings(mode)
+    run_id = experiment_id(
+        classes, args, task, {**options, **protocol, "record_time": args.record_time}
+    )
     results = {cls.name: Summary() for cls in classes}
-    records_path = args.resume or args.report_dir / datetime.now().strftime("eval__%Y-%m-%d_%H-%M-%S-%f.jsonl")
+    records_path = args.resume or args.report_dir / datetime.now().strftime(
+        "eval__%Y-%m-%d_%H-%M-%S-%f.jsonl"
+    )
     records_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"[Run] records={records_path} root_seed={args.seed} workers={args.workers}", flush=True)
     with records_path.open("r+" if args.resume else "x+", encoding="utf-8") as records:
@@ -249,11 +323,23 @@ def main(argv=None):
             completed = read_completed(records, run_id, args.seeds, results)
         except (ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Cannot resume: {exc}") from exc
-        jobs = ((i + 1, seed, cls) for i, seed in enumerate(args.seeds)
-                for j, cls in enumerate(classes) if not completed[i * len(classes) + j])
-        metadata = {**options, "experiment_id": run_id, "task": task, "root_seed": args.seed}
+        jobs = (
+            (i + 1, seed, cls)
+            for i, seed in enumerate(args.seeds)
+            for j, cls in enumerate(classes)
+            if not completed[i * len(classes) + j]
+        )
+        metadata = {
+            **options,
+            **protocol,
+            "experiment_id": run_id,
+            "task": task,
+            "root_seed": args.seed,
+        }
         total = len(completed)
-        for count, (index, row, seconds) in enumerate(rollouts(jobs, args.workers, task, options), sum(completed) + 1):
+        for count, (index, row, seconds) in enumerate(
+            rollouts(jobs, args.workers, task, options), sum(completed) + 1
+        ):
             record = {**metadata, **asdict(row), "round": index, "scored": row.scored}
             if args.record_time:
                 record["episode_seconds"] = round(seconds, 6)

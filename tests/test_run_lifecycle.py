@@ -1,4 +1,5 @@
 """Test delayed generation, resource release and real simulator replay."""
+
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,8 +23,16 @@ def test_prompt_uses_current_episode_and_reuses_policy(monkeypatch):
     monkeypatch.setattr(generation, "call_llm", respond)
     policy = LLMBasedHeuristic()
     assert not prompts
-    context = dict(seed=1, physics_mode="soft", expose_physics_obs=True, X=25, Y=25,
-                   H=20, n_properties=4, obs_schema={"buffer": {"shape": (4,)}})
+    context = dict(
+        seed=1,
+        physics_mode="soft",
+        expose_physics_obs=True,
+        X=25,
+        Y=25,
+        H=20,
+        n_properties=4,
+        obs_schema={"buffer": {"shape": (4,)}},
+    )
     policy.prepare(context)
     policy.prepare(dict(context, seed=2))
     assert len(prompts) == 1
@@ -44,8 +53,17 @@ def test_failed_revision_cannot_be_saved_as_the_current_policy(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "offline-test")
     monkeypatch.setattr(generation, "call_llm", lambda *args: next(replies))
     policy = LLMBasedHeuristic()
-    policy.prepare(dict(physics_mode="rigid", expose_physics_obs=True, X=25, Y=25,
-                        H=20, n_properties=4, obs_schema={}))
+    policy.prepare(
+        dict(
+            physics_mode="rigid",
+            expose_physics_obs=True,
+            X=25,
+            Y=25,
+            H=20,
+            n_properties=4,
+            obs_schema={},
+        )
+    )
     assert policy.get_current_code()
     policy.regenerate("Use lower layers.")
     assert policy.get_current_code() is None
@@ -76,8 +94,9 @@ def test_close_on_error(monkeypatch, failure):
     monkeypatch.setattr(runner, "BoxPlanningEnvWrapper", lambda **kwargs: env)
     with pytest.raises(ValueError, match=failure):
         runner.run_episode_once(BrokenPolicy(), max_steps=1, seed=4)
-    assert events == (["reset", "closed"] if failure == "reset"
-                      else ["reset", "policy reset", "closed"])
+    assert events == (
+        ["reset", "closed"] if failure == "reset" else ["reset", "policy reset", "closed"]
+    )
 
 
 @pytest.mark.parametrize("mode", ["rigid", "soft"])
@@ -98,7 +117,42 @@ def test_mujoco_seed_replay(mode):
     finally:
         env.close()
 
-    single = runner.run_episode(FirstFit(), max_steps=2, seed=17, soft=mode == "soft", save_video=False)
+    single = runner.run_episode(
+        FirstFit(), max_steps=2, seed=17, soft=mode == "soft", save_video=False
+    )
     batch = runner.run_episode_once(FirstFit(), max_steps=2, seed=17, physics_mode=mode)
     assert batch.scored and batch.util == single
     assert batch.n_boxes > 0
+
+
+def test_policy_exhaustion_differs_from_full_pallet():
+    from core.context import task_scope
+    from heuristics.soft_policies import ExpertSoft
+
+    with task_scope({"boxes": [{"type": 1, "count": 1, "softness": 0.9}]}):
+        row = runner.run_episode_once(ExpertSoft(), 2, 7, physics_mode="soft")
+        assert row.term == "policy_exhausted" and row.steps == 0
+        assert row.n_boxes == 0 and row.util == 0 and row.scored
+
+
+def test_live_exhaustion_and_archived_origin_are_distinct(monkeypatch):
+    from heuristics.feasibility import NoFeasiblePlacement
+
+    monkeypatch.setenv("LLM_API_KEY", "offline-test")
+    monkeypatch.setattr(
+        generation, "call_llm", lambda *args: "def llm_policy(heur, obs):\n    return None"
+    )
+    policy = LLMBasedHeuristic()
+    policy.prepare(
+        dict(
+            physics_mode="soft",
+            expose_physics_obs=True,
+            X=25,
+            Y=25,
+            H=20,
+            n_properties=4,
+            obs_schema={},
+        )
+    )
+    with pytest.raises(NoFeasiblePlacement):
+        policy({})

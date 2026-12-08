@@ -1,5 +1,8 @@
+"""Export the recorded initialization fixture when run explicitly."""
+
+from pathlib import Path
+
 import numpy as np
 
-data = np.load("helpers/box_init_pose.npy")
-
-np.savetxt("box_init_pose.txt", data)
+if __name__ == "__main__":
+    np.savetxt("box_init_pose.txt", np.load(Path(__file__).with_suffix(".npy")))
