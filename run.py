@@ -3,7 +3,7 @@ import argparse
 
 from core.context import add_task_args, read_task, task_scope
 from core.registry import BUILTINS, build_registry, resolve_policy
-from core.runner import format_run_banner, run_episode
+from core.runner import format_run_banner, run_episode, seed_policy
 
 
 def parse_args(argv=None):
@@ -40,9 +40,13 @@ def main(argv=None):
 def _run(args):
     registry = build_registry()
     if args.list:
-        for name in sorted(registry):
-            print(name)
+        for name, cls in sorted(registry.items()):
+            if name == cls.name:
+                actions = "PLACE + REMOVE" if getattr(cls, "mixed", False) and getattr(
+                    cls, "allow_removal", True) else "PLACE"
+                print(f"{name:34} {actions}")
         return
+    seed_policy(args.seed)
     if args.debug:
         from debug.cli import run_debug_loop
 

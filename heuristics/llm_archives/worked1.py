@@ -9,7 +9,7 @@ from heuristics.feasibility import NoFeasiblePlacement
 class Worked1(BaseHeuristic):
     """Replace soft bases with hard arrivals, then prefer supported floor placements."""
 
-    name = "worked1"
+    name = "destacking_on"
     mixed = True
     allow_removal = True
 
@@ -84,5 +84,5 @@ class Worked1(BaseHeuristic):
 class Worked1PlaceOnly(Worked1):
     """Ablation with identical candidate ranking and no removal actions."""
 
-    name = "worked1_off"
+    name = "destacking_off"
     allow_removal = False

@@ -1,7 +1,10 @@
 """Shared execution and scoring for CLI, debug sessions and batch evaluation."""
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+import numpy as np
 
 from core.context import TERMINATION_REASONS, collect_run_context
 from env import BoxPlanningEnvWrapper, compute_utilization_volume
@@ -29,6 +32,12 @@ class EpisodeResult:
         return (self.error is None and self.fallback_reason is None
                 and self.requested_policy == self.actual_policy
                 and self.term in {"success", "unstable", "height_oob", "cutoff", "truncated", "no_placement"})
+
+
+def seed_policy(seed):
+    """Cover the global RNGs used by legacy and external Python policies."""
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
 
 
 def make_env(heuristic, physics_mode, expose_physics_obs, path=None):
@@ -60,6 +69,8 @@ def run_episode_once(
         if hasattr(env, "env"):
             env.env.verbose = verbose
             env.env.record_transitions = False
+        # Simulator construction can also consume global random numbers.
+        seed_policy(seed)
         if hasattr(heuristic, "prepare"):
             heuristic.prepare(collect_run_context(env, seed=seed, max_steps=max_steps))
         if hasattr(heuristic, "reset"):

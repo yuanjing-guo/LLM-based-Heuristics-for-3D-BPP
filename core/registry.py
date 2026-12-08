@@ -23,7 +23,11 @@ BASELINES = (
 )
 BUILTINS = {cls.name: cls for cls in (*BASELINES, LLMBasedHeuristic, MixedLLMHeuristic)}
 # Keep the original CLI spellings out of benchmark sweeps.
-ALIASES = {"expert_guidance2": "expert_guidance_2", "expert_guidance3": "expert_guidance_3"}
+ALIASES = {
+    "expert_guidance2": "expert_guidance_2",
+    "expert_guidance3": "expert_guidance_3",
+    "worked1": "destacking_on",
+}
 ARCHIVE_SUITES = {
     "rigid": ("before_training", "worker_guidance", "expert_guidance",
               "expert_guidance_2", "expert_guidance_3"),
@@ -34,7 +38,8 @@ ARCHIVE_SUITES = {
 
 def benchmark_names(physics_mode: str):
     """Exclude scratch archives and policies that require a live API request."""
-    return [cls.name for cls in BASELINES] + list(ARCHIVE_SUITES[physics_mode])
+    return [*(cls.name for cls in BASELINES), *ARCHIVE_SUITES[physics_mode],
+            "destacking_off", "destacking_on"]
 
 
 def discover_llm_archives(pkg_name: str = "heuristics.llm_archives") -> Registry:

@@ -31,10 +31,16 @@ jobs:
       - name: Verify the release entry points and paired rollouts
         run: |
           python run.py --list
-          python run.py --heuristic worked1 --soft --seed 17 --no_video --max_steps 8
+          python run.py --heuristic destacking_on --soft --seed 17 --no_video --max_steps 8
           python train_lora.py --help
           python merge_lora.py --help
-          python evaluate.py --heuristics worked1_off,worked1 --soft --rounds 7 --seed 42 \
+          python evaluate.py --heuristics destacking_off,destacking_on --soft --rounds 7 --seed 42 \
             --workers 2 --report_dir "$RUNNER_TEMP/mixed"
           cat "$RUNNER_TEMP"/mixed/*.txt
           cat "$RUNNER_TEMP"/mixed/*.jsonl
+      - name: Run a custom task with an importable policy
+        run: |
+          echo '{"buffer_size":5,"boxes":[{"type":1,"count":3},{"type":2,"count":3}]}' > "$RUNNER_TEMP/task.json"
+          python evaluate.py --task "$RUNNER_TEMP/task.json" --heuristics heuristics.first_fit:FirstFit,destacking_on \
+            --seeds 11 19 --workers 2 --report_dir "$RUNNER_TEMP/custom"
+          cat "$RUNNER_TEMP"/custom/*.txt

@@ -13,17 +13,16 @@ from dataclasses import asdict, fields
 from datetime import datetime
 from multiprocessing.util import Finalize
 from pathlib import Path
-from statistics import mean, pvariance
 
 from core.context import add_task_args, read_task, task_scope
 from core.registry import benchmark_names, build_registry, resolve_policy
-from core.runner import EpisodeResult, make_env, run_episode_once
+from core.runner import EpisodeResult, make_env, run_episode_once, seed_policy
 from heuristics.llm_entry import LLMBasedHeuristic
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Example: python evaluate.py --heuristics worked1_off,worked1 --soft "
+        "Example: python evaluate.py --heuristics destacking_off,destacking_on --soft "
         "--rounds 1000 --seed 42 --workers 4. Use --heuristics my_module:MyPolicy "
         "for a trusted importable BaseHeuristic class."))
     parser.add_argument("--heuristics", default="all", help="Comma-separated names or all.")
@@ -83,15 +82,33 @@ def evaluate_episode(policy, seed, **options):
         )
 
 
-def write_summary(stream, name, rows):
-    scored = [row for row in rows if row.scored]
-    print(f"\n[{name}] scored={len(scored)}/{len(rows)}", file=stream)
-    for field in ("util", "n_boxes"):
-        values = [getattr(row, field) for row in scored]
-        summary = f"mean={mean(values):.6f}  var={pvariance(values):.6f}" if values else "n/a"
-        print(f"  {field}: {summary}", file=stream)
-    print(f"  term_counts: {dict(Counter(row.term for row in rows))}", file=stream)
-    print(f"  fallbacks: {sum(row.fallback_reason is not None for row in rows)}", file=stream)
+class Summary:
+    """Online population moments keep memory independent of the number of results."""
+
+    def __init__(self):
+        self.total = self.scored = self.fallbacks = 0
+        self.terms = Counter()
+        self.means = dict.fromkeys(("util", "n_boxes", "removals"), 0.0)
+        self.m2 = dict.fromkeys(self.means, 0.0)
+
+    def add(self, row):
+        self.total += 1
+        self.terms[row.term] += 1
+        self.fallbacks += row.fallback_reason is not None
+        if row.scored:
+            self.scored += 1
+            for key, old in self.means.items():
+                value = getattr(row, key)
+                self.means[key] += (value - old) / self.scored
+                self.m2[key] += (value - old) * (value - self.means[key])
+
+    def write(self, stream, name):
+        print(f"\n[{name}] scored={self.scored}/{self.total}", file=stream)
+        for key, avg in self.means.items():
+            summary = f"mean={avg:.6f}  var={self.m2[key] / self.scored:.6f}" if self.scored else "n/a"
+            print(f"  {key}: {summary}", file=stream)
+        print(f"  term_counts: {dict(self.terms)}", file=stream)
+        print(f"  fallbacks: {self.fallbacks}", file=stream)
 
 
 class EpisodeWorker:
@@ -106,6 +123,7 @@ class EpisodeWorker:
 
     def run(self, job):
         index, seed, cls = job
+        seed_policy(seed)
         if issubclass(cls, LLMBasedHeuristic):
             if cls not in self.generated:
                 self.generated[cls] = cls()
@@ -161,7 +179,7 @@ def experiment_id(classes, args, task, options):
     sources = [root / name for name in (
         "env.py", "envs/mixed_env.py", "envs/scheduler.py", "helpers/task_config.py",
         "helpers/controller.json", "heuristics/base.py", "heuristics/feasibility.py",
-        "core/context.py", "core/runner.py", "evaluate.py")]
+        "core/context.py", "core/runner.py", "evaluate.py", "requirements.txt")]
     for path in sources + [Path(inspect.getfile(cls)) for cls in classes]:
         digest.update(path.read_bytes())
     return digest.hexdigest()
@@ -170,14 +188,16 @@ def experiment_id(classes, args, task, options):
 def read_completed(stream, run_id, seeds, results):
     """Only an unterminated final line can be discarded after interruption."""
     names = [f.name for f in fields(EpisodeResult)]
-    completed = set()
+    policy_index = {name: i for i, name in enumerate(results)}
+    completed = bytearray(len(seeds) * len(results))
+    seen = 0
     while True:
         start = stream.tell()
         line = stream.readline()
         if not line:
             break
         if not line.endswith("\n"):
-            if not completed:
+            if not seen:
                 raise ValueError("No complete checkpoint record found")
             stream.seek(start)
             stream.truncate()
@@ -187,12 +207,15 @@ def read_completed(stream, run_id, seeds, results):
             raise ValueError("Resume mismatch: check policies, seeds, task, settings and source files")
         row = EpisodeResult(**{key: record[key] for key in names})
         index = record["round"]
-        key = (index, row.requested_policy)
-        if (row.requested_policy not in results or key in completed or not 1 <= index <= len(seeds)
+        if (row.requested_policy not in results or type(index) is not int or not 1 <= index <= len(seeds)
                 or row.seed != seeds[index - 1] or row.scored != record["scored"]):
-            raise ValueError("Invalid or duplicate checkpoint record")
-        completed.add(key)
-        results[row.requested_policy].append(row)
+            raise ValueError("Invalid checkpoint record")
+        key = (index - 1) * len(results) + policy_index[row.requested_policy]
+        if completed[key]:
+            raise ValueError("Duplicate checkpoint record")
+        completed[key] = 1
+        seen += 1
+        results[row.requested_policy].add(row)
     return completed
 
 
@@ -213,7 +236,7 @@ def main(argv=None):
     options = dict(max_steps=args.max_steps, physics_mode=mode,
                    expose_physics_obs=not args.no_physics_obs, save_video=args.save_video)
     run_id = experiment_id(classes, args, task, options)
-    results = {cls.name: [] for cls in classes}
+    results = {cls.name: Summary() for cls in classes}
     records_path = args.resume or args.report_dir / datetime.now().strftime("eval__%Y-%m-%d_%H-%M-%S-%f.jsonl")
     records_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"[Run] records={records_path} root_seed={args.seed} workers={args.workers}", flush=True)
@@ -222,20 +245,23 @@ def main(argv=None):
             completed = read_completed(records, run_id, args.seeds, results)
         except (ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"Cannot resume: {exc}") from exc
-        jobs = ((i, seed, cls) for i, seed in enumerate(args.seeds, 1) for cls in classes
-                if (i, cls.name) not in completed)
+        jobs = ((i + 1, seed, cls) for i, seed in enumerate(args.seeds)
+                for j, cls in enumerate(classes) if not completed[i * len(classes) + j])
         metadata = {**options, "experiment_id": run_id, "task": task, "root_seed": args.seed}
-        for index, row in rollouts(jobs, args.workers, task, options):
+        total = len(completed)
+        for count, (index, row) in enumerate(rollouts(jobs, args.workers, task, options), sum(completed) + 1):
             record = {**metadata, **asdict(row), "round": index, "scored": row.scored}
             print(json.dumps(record, allow_nan=False), file=records, flush=True)
-            results[row.requested_policy].append(row)
+            results[row.requested_policy].add(row)
+            if count % 100 == 0:
+                print(f"[Progress] {count}/{total} episodes", flush=True)
 
     with records_path.with_suffix(".txt").open("w", encoding="utf-8") as report:
         print(f"Policies: {', '.join(results)}\nSettings: {metadata}", file=report)
-        for name, rows in results.items():
-            write_summary(report, name, rows)
-            print(f"[{name}] scored={sum(r.scored for r in rows)}/{len(rows)}")
-    if any(not row.scored for rows in results.values() for row in rows):
+        for name, summary in results.items():
+            summary.write(report, name)
+            print(f"[{name}] scored={summary.scored}/{summary.total}")
+    if any(s.scored != s.total for s in results.values()):
         raise SystemExit("Incomplete evaluation. Check unscored episodes in the report.")
 
 

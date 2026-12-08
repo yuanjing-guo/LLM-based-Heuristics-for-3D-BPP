@@ -104,11 +104,11 @@ def test_policy_state_and_paired_decision():
     assert enabled.rehandled == {8} and not Worked1().rehandled
     enabled.reset()
     assert not enabled.rehandled and enabled.pending is None
-    assert build_registry()["worked1_off"] is Worked1PlaceOnly
+    assert build_registry()["destacking_off"] is Worked1PlaceOnly
 
 
 def test_resume_preserves_pairs_and_rejects_mismatch(tmp_path):
-    args = ["--heuristics", "worked1_off,worked1", "--rounds", "2", "--seed", "42",
+    args = ["--heuristics", "destacking_off,destacking_on", "--rounds", "2", "--seed", "42",
             "--soft", "--max_steps", "3", "--report_dir", str(tmp_path)]
     evaluate.main(args)
     path = next(tmp_path.glob("*.jsonl"))
@@ -171,3 +171,30 @@ def test_lora_sample_masking():
         row = json.loads(line)
         llm_based_function._extract_code(row["output"])
         assert encode_example(tokenizer, row)["labels"] == [-100, -100, 7, 8]
+
+
+def test_online_summary_tracks_failures_without_bias():
+    stats = evaluate.Summary()
+    for seed, value in enumerate([0.25, 0.5, 0.75]):
+        stats.add(evaluate.EpisodeResult(seed, "a", "a", value, 4, 4, "cutoff"))
+    stats.add(evaluate.EpisodeResult(3, "a", "b", 1.0, 8, 8, "success", fallback_reason="offline"))
+    assert (stats.scored, stats.total, stats.fallbacks) == (3, 4, 1)
+    assert stats.means["util"] == 0.5
+    assert stats.m2["util"] / stats.scored == pytest.approx(np.var([0.25, 0.5, 0.75]))
+
+
+def test_live_policies_cannot_fork_or_resume(tmp_path):
+    with pytest.raises(SystemExit, match="Archive live code"):
+        evaluate.main(["--heuristics", "llm_mixed", "--workers", "2",
+                       "--seeds", "17", "--report_dir", str(tmp_path)])
+    assert not list(tmp_path.iterdir())
+
+
+def test_resume_rejects_duplicate_rows():
+    from dataclasses import asdict
+    from io import StringIO
+
+    row = evaluate.EpisodeResult(17, "a", "a", 0.1, 1, 1, "cutoff")
+    line = json.dumps(dict(asdict(row), round=1, experiment_id="x", scored=True)) + "\n"
+    with pytest.raises(ValueError, match="Duplicate"):
+        evaluate.read_completed(StringIO(line * 2), "x", [17], {"a": evaluate.Summary()})
