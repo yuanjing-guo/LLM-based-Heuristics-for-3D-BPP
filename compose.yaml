@@ -1,0 +1,43 @@
+name: llm-bpp
+
+# Build once with docker compose build. CLI services use the same local image.
+x-runtime: &runtime
+  image: llm-bpp:local
+  pull_policy: never
+  security_opt:
+    - no-new-privileges:true
+  environment:
+    - LLM_API_KEY
+    - LLM_API_URL
+    - LLM_MODEL
+  volumes:
+    - .:/workspace
+
+services:
+  web:
+    <<: *runtime
+    build:
+      context: .
+    command: ["python", "-m", "uvicorn", "demo.web.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/workspace:ro
+      - ./video_demo:/workspace/video_demo
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  simulation:
+    <<: *runtime
+    profiles: [cli]
+    command: ["python", "run.py", "--heuristic", "destacking_on", "--soft", "--seed", "17"]
+
+  benchmark:
+    <<: *runtime
+    profiles: [cli]
+    command: ["python", "evaluate.py", "--heuristics", "destacking_off,destacking_on",
+              "--soft", "--rounds", "7", "--seed", "42", "--workers", "2"]
