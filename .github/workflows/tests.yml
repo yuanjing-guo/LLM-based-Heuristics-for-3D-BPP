@@ -1,6 +1,6 @@
 name: Evaluation tests
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -51,3 +51,79 @@ jobs:
           python evaluate.py --task "$RUNNER_TEMP/task.json" --heuristics heuristics.first_fit:FirstFit,destacking_on \
             --seeds 11 19 --workers 2 --report_dir "$RUNNER_TEMP/custom"
           cat "$RUNNER_TEMP"/custom/*.txt
+      - name: Smoke test all three task definitions
+        run: |
+          for dataset in 1 2 3; do
+            python evaluate.py --task "configs/dataset$dataset.json" --heuristics first_fit \
+              --seeds 17 --max_steps 3 --report_dir "$RUNNER_TEMP/smoke-$dataset"
+          done
+
+  benchmark:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [1, 2, 3]
+        suite: [rigid, soft, online, sensitivity]
+    env:
+      PYNPUT_BACKEND: dummy
+      MUJOCO_GL: glx
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      DATASET: ${{ matrix.dataset }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Install headless simulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgl1 libgl1-mesa-dri
+          python -m pip install -r requirements.txt
+      - name: Run paired policies on identical episode seeds
+        run: |
+          case "$SUITE" in
+            rigid)
+              policies=best_fit,before_training,worker_guidance,expert_guidance,expert_guidance_2,expert_guidance_3
+              options=(--rounds 5) ;;
+            soft)
+              policies=before_training_soft,worker_guidance_simple_soft,worker_guidance_specific_soft,expert_guidance_soft
+              options=(--soft --rounds 5) ;;
+            online|sensitivity)
+              policies=destacking_off,destacking_on
+              options=(--soft --buffer_size 1 --rounds 7) ;;
+          esac
+          task="configs/dataset$DATASET.json"
+          if [[ "$SUITE" == sensitivity ]]; then
+            # Keep geometry, density, material and arrival seeds fixed.
+            task_json=$(jq '(.boxes[] | select(.softness == 0.9) | .softness) = 1.8' "$task")
+            exec <<< "$task_json"
+            task=/dev/stdin
+          fi
+          python evaluate.py --task "$task" --heuristics "$policies" \
+            "${options[@]}" --seed 42 --workers 2 --max_steps 200 --report_dir results
+      - name: Print individual outcomes and summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          for path in Path("results").glob("*.jsonl"):
+              for line in path.read_text().splitlines():
+                  row = json.loads(line)
+                  fields = ("seed", "requested_policy", "actual_policy", "scored", "util", "n_boxes",
+                            "removals", "term", "steps", "error", "fallback_reason")
+                  print("TRIAL", json.dumps({key: row[key] for key in fields}))
+          PY
+          cat results/*.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dataset-${{ matrix.dataset }}-${{ matrix.suite }}
+          path: results/
+          if-no-files-found: error

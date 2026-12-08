@@ -1,0 +1,9 @@
+{
+  "buffer_size": 5,
+  "boxes": [
+    {"type": 1, "size": [0.03, 0.03, 0.03], "friction": [1.0, 0.005, 0.0001], "density": 500, "softness": 0.9, "count": 10},
+    {"type": 1, "size": [0.025, 0.03, 0.03], "friction": [1.0, 0.005, 0.0001], "density": 500, "softness": 0.2, "count": 20},
+    {"type": 3, "size": [0.025, 0.025, 0.03], "friction": [1.0, 0.005, 0.0001], "density": 5000, "softness": 0.2, "count": 20},
+    {"type": 3, "size": [0.025, 0.025, 0.025], "friction": [1.0, 0.005, 0.0001], "density": 5000, "softness": 0.9, "count": 10}
+  ]
+}
