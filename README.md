@@ -5,7 +5,7 @@
 
 Evaluate human-guided packing heuristics on a fixed pallet in MuJoCo and robosuite. The simulator places rigid or deformable boxes at grid targets, steps the dynamics and scores retained voxel occupancy. Online policies can remove exposed boxes and return them to the queue.
 
-[Presentation](slides/LLM-based-Heuristics-for-3D-BPP.pptx) · [Simulation](env.py) · [Policy API](heuristics/base.py) · [Experiment records](report/README.md)
+[Simulation](env.py) · [Policy API](heuristics/base.py) · [Experiment records](report/README.md)
 
 **Protocol `pallet-v2`** separates corrected [soft](heuristics/soft_policies.py) and [rigid](heuristics/rigid_policies.py) policies from [original generations](heuristics/llm_archives/). The [4,200 historical episodes](report/benchmark.md) and [replay](assets/comparison.gif) belong to [880f827](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/tree/880f827). Use that revision for historical reproduction.
 
@@ -96,13 +96,7 @@ python optimize.py --workers 8 --output results/astra --final
 - Run `docker compose run --rm simulation python run.py --debug --debug_start 0 --soft` for interactive feedback. Generated Python executes in the process. Use trusted providers and isolate sensitive files. Archive the policy before parallel evaluation or resume.
 - [LoRA training](train_lora.py) and [adapter merging](merge_lora.py) use a separate CUDA environment with [optional dependencies](requirements-lora.txt). They are outside the CPU benchmark.
 
-## Contributions
-
-**Yuanjing Guo** adapted the simulation platform and built the interface between packing heuristics and the environment. The [simulator](env.py) and [policy interface](heuristics/base.py) show how candidate placements become physics-tested actions.
-
-Haoyu and Qiaomu developed the handcrafted policy collection and LLM generation platform. Rokaia conducted comparative evaluation. The team integrated the framework and iteratively refined policies together. See slide 42 of the [team presentation](slides/LLM-based-Heuristics-for-3D-BPP.pptx).
-
-### Removal and physics feedback experiment
+## Removal and physics feedback experiment
 
 Run the four FEM arms with the same development queues and held-out seeds:
 

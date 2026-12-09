@@ -297,7 +297,7 @@ sensitivity,3,destacking_on,440213415,0.57016,43,unstable,70,13
 
 ## Protocol
 
-The [team slides](../slides/LLM-based-Heuristics-for-3D-BPP.pptx) describe the box families, five-round comparisons and seven-round online study (slides 18–20, 24, 30 and 40). The [pre-release task definitions](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/blob/02e73b27bd1f5f6cc1896d88873441212c14068c/README.md#9-experimental-setup) supply the exact sizes and properties. These runs use the current simulator with fresh, matched seeds. The historical reports do not identify every code revision or setting.
+The [pre-release task definitions](https://github.com/yuanjing-guo/LLM-based-Heuristics-for-3D-BPP/blob/02e73b27bd1f5f6cc1896d88873441212c14068c/README.md#9-experimental-setup) supply the exact sizes and properties. These runs use the current simulator with fresh, matched seeds. The historical reports do not identify every code revision or setting.
 
 | Task | Counts by box class | Half-extents in mm, in class order |
 | --- | --- | --- |
