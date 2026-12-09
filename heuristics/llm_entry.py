@@ -101,7 +101,14 @@ class LLMBasedHeuristic(BaseHeuristic):
                 return self._use_fallback("generation_failed")
             # Live generation executes trusted Python. Keep it out of the source tree.
             self._compile(code)
-        except (SyntaxError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+        ) as exc:
             return self._use_fallback(f"invalid_generation:{type(exc).__name__}")
         except OSError as exc:
             return self._use_fallback(f"request_failed:{type(exc).__name__}")
@@ -129,12 +136,19 @@ class MixedLLMHeuristic(LLMBasedHeuristic):
 class RankedExpression(BaseHeuristic):
     """Select a legal action using a frozen, validated model-generated expression."""
 
-    def __init__(self, expression):
+    def __init__(self, expression, *, study=False, removal=False):
         super().__init__()
         from heuristics.llm_based.validation import parse_score
 
-        self.tree, self.policy_sha256 = parse_score(expression)
+        self.tree, self.policy_sha256 = parse_score(expression, study=study)
+        self.study_features = study
+        self.mixed = study
+        self.allow_removal = removal
+        self.rehandled = set()
         self.name = "astra_" + self.policy_sha256[:12]
+
+    def reset(self):
+        self.rehandled.clear()
 
     def __call__(self, obs):
         from numpy.lib.stride_tricks import sliding_window_view
@@ -149,6 +163,12 @@ class RankedExpression(BaseHeuristic):
         buried = soft.any(axis=2)
         top_soft = np.take_along_axis(soft, np.maximum(top - 1, 0)[..., None], axis=2)[..., 0]
         fill = np.count_nonzero(pallet) / pallet.size
+        if self.study_features:
+            owners = obs["voxel_owner"]
+            strain = np.zeros_like(pallet, dtype=float)
+            for bid, ratio in obs["strain_ratio"].items():
+                strain[owners == bid] = ratio
+            column_strain = strain.max(axis=2)
         best, action = -np.inf, None
         cache = {}
         for slot, rotation, dims, x, y, z in self.candidates(obs):
@@ -185,11 +205,66 @@ class RankedExpression(BaseHeuristic):
                 pressure=mass * 25 / (dx * dy),
                 soft=float(self.slot_physics(obs, slot)[0] > 0.5),
             )
+            if self.study_features:
+                if "strain" not in cache[dims]:
+                    cache[dims]["strain"] = sliding_window_view(column_strain, (dx, dy))[x, y].max(
+                        (1, 2)
+                    )
+                features.update(
+                    remove=0.0,
+                    strain=cache[dims]["strain"],
+                    rehandled=float(int(obs["front_ids"][slot]) in self.rehandled),
+                )
             scores = np.broadcast_to(evaluate_score(self.tree, features), x.shape)
             i = int(np.argmax(scores))
             if scores[i] > best:
                 best = scores[i]
                 action = (slot, rotation, int(x[i]), int(y[i]))
+        if self.study_features and action is not None:
+            action = (0, *action)
+        if self.allow_removal:
+            for index in np.flatnonzero(obs["removable_mask"]):
+                bid = int(obs["pallet_ids"][index])
+                x, y, z, dx, dy, dz = map(int, obs["pallet_footprints"][index])
+                region = np.s_[x : x + dx, y : y + dy]
+                below = owners[region][:, :, :z]
+                material = pallet[owners == bid]
+                mass = (
+                    float(material.mean()) * 1000 * dx * dy * dz * self.bin_size**3
+                    if material.size
+                    else 0.0
+                )
+                under = soft[region][:, :, :z]
+                surface_under = owners[region][:, :, z - 1] if z else None
+                features = dict(
+                    remove=1.0,
+                    rehandled=float(bid in self.rehandled),
+                    strain=max(
+                        (obs["strain_ratio"].get(int(k), 0.0) for k in np.unique(below)),
+                        default=0.0,
+                    ),
+                    volume=dx * dy * dz / 512,
+                    area=dx * dy / 64,
+                    mass=mass,
+                    pressure=mass * 25 / (dx * dy),
+                    soft=float(np.any(soft[owners == bid])),
+                    floor=float(z == 0),
+                    z=z / self.H,
+                    height=dz / self.H,
+                    support=float((surface_under >= 0).mean()) if z else 1.0,
+                    weak=float(under[:, :, -1].mean()) if z else 0.0,
+                    buried=float(under.any(axis=2).mean()),
+                    relief=float(np.ptp(surface[region]) * 100),
+                    gap=0.0,
+                    edge=sum((x == 0, y == 0, x + dx == self.X, y + dy == self.Y)) / 4,
+                    center=abs((x + dx / 2) / self.X - 0.5) + abs((y + dy / 2) / self.Y - 0.5),
+                    fill=fill,
+                )
+                score = float(evaluate_score(self.tree, features))
+                if score > best:
+                    best, action = score, (1, int(index), 0, 0, 0)
         if action is None:
             raise NoFeasiblePlacement
+        if self.allow_removal and action[0] == 1:
+            self.rehandled.add(int(obs["pallet_ids"][action[1]]))
         return action

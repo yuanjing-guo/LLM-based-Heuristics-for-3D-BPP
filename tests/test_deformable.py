@@ -73,6 +73,9 @@ def test_overload_does_not_commit_candidate():
             assert done and info["termination_reason"] == "compression_failure"
             assert info["failure_box"] == before["pallet_ids"][0]
             assert info["peak_strain"] >= 0.05 and reward == pytest.approx(216 / 12500)
+            mesh = wrapper.env.flex.replay_mesh()
+            assert mesh["solver_valid"] and len(mesh["solver_ids"]) == 2
+            assert len(set(wrapper.env.voxel_owner.ravel()) - {-1}) == 1
             assert after["pallet_count"] == 1
             np.testing.assert_array_equal(before["pallet_obs_density"], after["pallet_obs_density"])
             np.testing.assert_array_equal(before["surface_height_m"], after["surface_height_m"])

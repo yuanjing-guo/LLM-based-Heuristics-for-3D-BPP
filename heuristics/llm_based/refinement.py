@@ -19,7 +19,13 @@ DIRECTIONS = (
 
 def request_candidate(folder, key, cfg, direction, feedback):
     prompt = design_prompt(direction, feedback)
-    number = max((int(p.stem.split("-")[-1]) for p in folder.glob("request-*.json")), default=0) + 1
+    number = (
+        max(
+            (int(p.stem.split("-")[-1]) for p in folder.glob("request-*.json")),
+            default=0,
+        )
+        + 1
+    )
     if number > cfg["max_requests"]:
         raise RuntimeError("Request budget exhausted")
     path = folder / f"request-{number:02d}.json"
@@ -105,7 +111,12 @@ def evaluate_grid(folder, pool, jobs):
             print(f"{folder.name}: {len(rows)} trials recorded", flush=True)
     return sorted(
         rows,
-        key=lambda row: (row["requested_policy"], row["dataset"], row["seed"], row["physics_mode"]),
+        key=lambda row: (
+            row["requested_policy"],
+            row["dataset"],
+            row["seed"],
+            row["physics_mode"],
+        ),
     )
 
 
@@ -240,7 +251,10 @@ def paired_report(folder, rows, cfg, winner, seeds):
     with (folder / "episodes.jsonl").open("w") as stream:
         for r in rows:
             print(json.dumps(r, allow_nan=False), file=stream)
-    write("episodes.csv", [{k: v for k, v in r.items() if k != "last_actions"} for r in rows])
+    write(
+        "episodes.csv",
+        [{k: v for k, v in r.items() if k != "last_actions"} for r in rows],
+    )
     summary, effects, values = [], [], {}
     for mode in modes:
         for policy in policies:
@@ -375,3 +389,217 @@ def draw_results(folder, summary, policies, tasks):
             f'<text x="26" y="598" font-size="14">Paired seeds per task: {summary[0]["n"]}. Soft uses compliant rigid contacts. Deformable uses elastic solids.</text></g></svg>'
         )
         (folder / ("termination.svg" if failure else "utilization.svg")).write_text("".join(svg))
+
+
+class EpisodeReplay:
+    """Store committed observations and solver output at reset and after every action."""
+
+    def __init__(self, path):
+        from pathlib import Path
+
+        self.path = Path(path)
+        self.index = []
+        self.previous = None
+
+    def start(self, env, obs):
+        import numpy as np
+
+        self.path.mkdir(parents=True, exist_ok=True)
+        save_record(
+            self.path / "materials.json",
+            {
+                int(k): {
+                    key: np.asarray(v[key]).tolist()
+                    for key in (
+                        "density",
+                        "softness",
+                        "young",
+                        "poisson",
+                        "damping",
+                        "critical_strain",
+                        "size",
+                        "friction",
+                    )
+                }
+                for k, v in env.materials.items()
+            },
+        )
+        self.append(env, obs, None, {})
+
+    def append(self, env, obs, action, info):
+        import numpy as np
+
+        fields = {k: v for k, v in obs.items() if isinstance(v, np.ndarray)}
+        fields.update(env.flex.replay_mesh())
+        fields["voxel_owner"] = getattr(
+            env, "voxel_owner", np.full_like(obs["pallet_obs_density"], -1, dtype=int)
+        )
+        step = len(self.index)
+        target = self.path / f"{step}.npz"
+        with target.with_suffix(".tmp").open("wb") as stream:
+            np.savez_compressed(stream, **fields)
+        target.with_suffix(".tmp").replace(target)
+        record = {
+            "step": step,
+            "action": list(map(int, action)) if action is not None else None,
+            "failure": info.get("termination_reason"),
+            "failure_box": info.get("failure_box"),
+            "box": None,
+            "solver_valid": bool(fields["solver_valid"]),
+        }
+        if action is not None:
+            op, index = map(int, action[:2])
+            record["box"] = int(self.previous["pallet_ids" if op else "front_ids"][index])
+        self.previous = {k: obs[k].copy() for k in ("front_ids", "pallet_ids")}
+        self.index.append(record)
+
+    def finish(self):
+        save_record(self.path / "steps.json", self.index)
+
+
+def query_replay(catalog, request):
+    """Read bounded slices from an enumerated parent development episode."""
+    from pathlib import Path
+    import numpy as np
+
+    import math
+
+    episode = request["episode"]
+    if episode not in catalog:
+        raise ValueError("Unknown development episode")
+    path = Path(catalog[episode])
+    steps = json.loads((path / "steps.json").read_text())
+    field, step = request["field"], int(request["step"])
+    if field == "steps":
+        return steps[max(0, step) : max(0, step) + 12]
+    if field == "materials":
+        return json.loads((path / "materials.json").read_text())
+    if not 0 <= step < len(steps):
+        raise ValueError("Unknown step")
+    with np.load(path / f"{step}.npz", allow_pickle=False) as data:
+        if field == "box":
+            if len(request["start"]) != 1:
+                raise ValueError("Use start=[box_id] for box lookup")
+            bid = request["start"][0]
+            where = np.argwhere(data["voxel_owner"] == bid)
+            solver = np.flatnonzero(data["solver_ids"] == bid)
+            return {
+                "id": bid,
+                "occupied_voxels": len(where),
+                "bounds_xyz": [where.min(0).tolist(), where.max(0).tolist()] if len(where) else [],
+                "material": json.loads((path / "materials.json").read_text()).get(str(bid)),
+                "strain": float(data["strain"][solver[0]])
+                if len(solver) and "strain" in data.files
+                else None,
+            }
+        if field == "fields":
+            return {k: list(data[k].shape) for k in data.files}
+        if field not in data.files:
+            raise ValueError("Unknown field")
+        arr = data[field]
+        start, size = request["start"], request["size"]
+        if (
+            len(start) != arr.ndim
+            or len(size) != arr.ndim
+            or any(x < 0 or n < 1 or x + n > dim for x, n, dim in zip(start, size, arr.shape))
+            or math.prod(size) > 160
+        ):
+            raise ValueError("Slice must fit the field and contain at most 160 values")
+        return arr[tuple(slice(x, x + n) for x, n in zip(start, size))].tolist()
+
+
+def study_candidate(folder, cfg, key, generation, index, parent, leaders, removal, full):
+    from pathlib import Path
+    from heuristics.llm_based.llm_based_function import study_prompt
+    from heuristics.llm_based.validation import parse_score
+
+    feedback = feedback_for(parent, leaders) if parent else ""
+    prompt = study_prompt(DIRECTIONS[(generation + index) % len(DIRECTIONS)], feedback, removal)
+    slot = folder / "requests" / f"g{generation}-p{index}"
+
+    def request(label, brief, schema=None, limit=3500):
+        path = slot / f"{label}.json"
+        if path.exists():
+            record = json.loads(path.read_text())
+            if record["prompt"] != brief:
+                raise ValueError("Request checkpoint mismatch")
+            return record["candidate"]
+        used = sum(
+            json.loads(f.read_text())["usage"]["total_tokens"]
+            for f in (folder / "requests").glob("*/*.json")
+        )
+        if used + len(brief.encode()) + limit + 1000 > cfg["max_tokens_per_arm"]:
+            raise ValueError("Arm token budget reached")
+        answer = official_response(key, cfg["model"], brief, schema=schema, max_output=limit)
+        save_record(path, {**answer, "prompt": brief})
+        return answer["candidate"]
+
+    if full and parent:
+        catalog = {}
+        for task in cfg["tasks"]:
+            for seed in cfg["development"]:
+                episode = f"{Path(task).stem}/{seed}"
+                catalog[episode] = folder / "replay" / parent["policy"] / episode
+        prompt += "\nAvailable parent development episodes (step 0 is reset): " + json.dumps(
+            {k: len(json.loads((p / "steps.json").read_text())) - 1 for k, p in catalog.items()}
+        )
+        integer_list = {"type": "array", "items": {"type": "integer"}}
+        props = {
+            "episode": {"type": "string"},
+            "step": {"type": "integer"},
+            "field": {"type": "string"},
+            "start": integer_list,
+            "size": integer_list,
+        }
+        schema = {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": props,
+                        "required": list(props),
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "additionalProperties": False,
+            "required": ["queries"],
+        }
+        for turn in range(cfg["query_rounds"]):
+            brief = (
+                prompt
+                + """
+Inspect parent episodes before writing a formula. Request up to four slices, or zero to finish.
+For a box lookup request field box with start=[box_id] and size=[].
+Fields: steps (step starts a 12-action window), materials, fields, voxel_owner,
+pallet_obs_density, pallet_obs_softness (XYZ), surface_height_m (XY), strain and solver_ids
+(aligned vectors), vertices (box,node,xyz), rest, elements, solver_valid. For indexed
+arrays use matching start and size vectors; at most 160 elements. Other fields take [].
+Step k shows committed state after action k and separate solver response, even on failure."""
+            )
+            queries = request(f"query-{turn}", brief, schema, 2000)["queries"]
+            if not queries:
+                break
+            results = []
+            for q in queries:
+                try:
+                    value = query_replay(catalog, q)
+                except (ValueError, KeyError, TypeError) as exc:
+                    value = {"error": str(exc)}
+                results.append({"query": q, "result": value})
+            prompt += "\nDevelopment snapshot responses: " + json.dumps(
+                results, sort_keys=True, separators=(",", ":")
+            )
+    reply = request("formula", prompt)
+    _, digest = parse_score(reply["score"], study=True)
+    return {
+        "policy": "astra_" + digest[:12],
+        "sha256": digest,
+        "expression": reply["score"],
+        "hypothesis": reply["hypothesis"],
+        "generation": generation,
+        "parent": parent["policy"] if parent else None,
+    }

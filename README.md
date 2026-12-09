@@ -101,3 +101,20 @@ python optimize.py --workers 8 --output results/astra --final
 **Yuanjing Guo** adapted the simulation platform and built the interface between packing heuristics and the environment. The [simulator](env.py) and [policy interface](heuristics/base.py) show how candidate placements become physics-tested actions.
 
 Haoyu and Qiaomu developed the handcrafted policy collection and LLM generation platform. Rokaia conducted comparative evaluation. The team integrated the framework and iteratively refined policies together. See slide 42 of the [team presentation](slides/LLM-based-Heuristics-for-3D-BPP.pptx).
+
+### Removal and physics feedback experiment
+
+Run the four FEM arms with the same development queues and held-out seeds:
+
+```bash
+python optimize.py --config configs/refinement_2x2.json --output results/factorial --workers 16 --final
+```
+
+A/B place boxes. C/D can also remove top-accessible boxes. B/D can inspect parent
+development episodes by step, box or voxel region during formula generation.
+All arms share live strain features and a 200-action limit. Each arm evaluates
+20 candidates on 15 queues and freezes its winner before testing on 300 queues.
+Unscored development episodes contribute zero to selection and retain their raw
+error status on disk. Held-out contrasts use complete paired seeds. Report
+retained volume, terminations, removals and actions alongside each contrast.
+An interrupted run resumes using the same output directory and source version.

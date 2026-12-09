@@ -57,7 +57,9 @@ def seed_policy(seed):
 
 def make_env(heuristic, physics_mode, expose_physics_obs, path=None):
     options = dict(
-        save_video_path=path, physics_mode=physics_mode, expose_physics_obs=expose_physics_obs
+        save_video_path=path,
+        physics_mode=physics_mode,
+        expose_physics_obs=expose_physics_obs,
     )
     if getattr(heuristic, "mixed", False):
         return MixedBoxPlanningEnvWrapper(
@@ -78,6 +80,7 @@ def run_episode_once(
     environment=None,
     verbose=False,
     trace=None,
+    replay=None,
 ) -> EpisodeResult:
     """A supplied headless environment is reset here and closed by its owner."""
     if max_steps <= 0 or seed < 0:
@@ -105,10 +108,22 @@ def run_episode_once(
         if hasattr(heuristic, "reset"):
             heuristic.reset()
 
+        if replay:
+            replay.start(env.env, obs)
         term = "cutoff"
         error = None
         for step in range(1, max_steps + 1):
             try:
+                if getattr(heuristic, "study_features", False):
+                    obs["voxel_owner"] = getattr(
+                        env.env,
+                        "voxel_owner",
+                        np.full_like(obs["pallet_obs_density"], -1, dtype=int),
+                    )
+                    obs["strain_ratio"] = {
+                        bid: value / env.env.materials[bid]["critical_strain"]
+                        for bid, value in env.env.flex.strains.items()
+                    }
                 action = heuristic(obs)
             except NoFeasiblePlacement:
                 # Distinguish an exhausted search rule from a physically full action space.
@@ -121,6 +136,8 @@ def run_episode_once(
                 step -= 1
                 break
             obs, _, terminated, truncated, info = env.step(action)
+            if replay:
+                replay.append(env.env, obs, action, info)
             if trace is not None and "trace" in info:
                 trace.append(info["trace"])
             reason = info.get("termination_reason")

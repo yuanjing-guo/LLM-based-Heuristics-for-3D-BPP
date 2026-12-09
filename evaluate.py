@@ -120,7 +120,11 @@ def score_frozen(job):
     with task_scope(job["task"]):
         seed_policy(job["seed"])
         policy = (
-            RankedExpression(job["expression"])
+            RankedExpression(
+                job["expression"],
+                study=job.get("study", False),
+                removal=job.get("removal", False),
+            )
             if job["expression"]
             else resolve_policy(job["policy"], build_registry(include_archives=False))()
         )
@@ -128,9 +132,19 @@ def score_frozen(job):
             raise ValueError("Frozen policy digest mismatch")
         start = perf_counter()
         trace = deque(maxlen=3)
+        from heuristics.llm_based.refinement import EpisodeReplay
+
+        replay = EpisodeReplay(job["replay"]) if job.get("replay") else None
         row = evaluate_episode(
-            policy, job["seed"], physics_mode=job["mode"], max_steps=200, trace=trace
+            policy,
+            job["seed"],
+            physics_mode=job["mode"],
+            max_steps=job.get("max_steps", 200),
+            trace=trace,
+            replay=replay,
         )
+        if replay:
+            replay.finish()
         return {
             **asdict(row),
             "scored": row.scored,
@@ -193,10 +207,15 @@ class EpisodeWorker:
             policy = cls()
         env = None
         if not self.options["save_video"]:
-            key = (getattr(policy, "mixed", False), getattr(policy, "allow_removal", True))
+            key = (
+                getattr(policy, "mixed", False),
+                getattr(policy, "allow_removal", True),
+            )
             if key not in self.envs:
                 env = make_env(
-                    policy, self.options["physics_mode"], self.options["expose_physics_obs"]
+                    policy,
+                    self.options["physics_mode"],
+                    self.options["expose_physics_obs"],
                 )
                 self.resources.callback(env.close)
                 self.envs[key] = env
@@ -352,7 +371,10 @@ def main(argv=None):
         "eval__%Y-%m-%d_%H-%M-%S-%f.jsonl"
     )
     records_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[Run] records={records_path} root_seed={args.seed} workers={args.workers}", flush=True)
+    print(
+        f"[Run] records={records_path} root_seed={args.seed} workers={args.workers}",
+        flush=True,
+    )
     with records_path.open("r+" if args.resume else "x+", encoding="utf-8") as records:
         try:
             completed = read_completed(records, run_id, args.seeds, results)

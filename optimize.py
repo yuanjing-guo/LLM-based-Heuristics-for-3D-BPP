@@ -94,8 +94,140 @@ def run(folder, cfg, workers, final, key):
                 raise ValueError("Inspect unscored test episodes. Never optimize on test data.")
             paired_report(folder, rows, cfg, winner["policy"], test)
             save_record(
-                folder / "completed.json", {"test_trials": len(rows), "winner": winner["policy"]}
+                folder / "completed.json",
+                {"test_trials": len(rows), "winner": winner["policy"]},
             )
+
+
+def factorial(folder, cfg, workers, final, key):
+    from statistics import mean
+    from collections import Counter
+    from heuristics.llm_based.refinement import study_candidate
+    from analysis.benchmark import interval
+    import numpy as np
+
+    test = split_seeds(cfg)
+    if cfg["model"] != "gpt-6-astra":
+        raise ValueError("Unexpected model")
+    manifest = {"config": cfg, "source": fingerprint(cfg), "test": test}
+    path = folder / "manifest.json"
+    if path.exists() and json.loads(path.read_text()) != manifest:
+        raise ValueError("Study definition changed")
+    save_record(path, manifest)
+
+    def trials(candidates, seeds, arm, development):
+        removal, full = cfg["arms"][arm]
+        for j in jobs_for(cfg, candidates, seeds, ["deformable"]):
+            j.update(study=True, removal=removal, max_steps=cfg["max_steps"])
+            if development and full:
+                j["replay"] = str(
+                    folder / arm / "replay" / j["policy"] / j["dataset"] / str(j["seed"])
+                )
+            yield j
+
+    winners = {}
+    with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")) as pool:
+        for arm, (removal, full) in cfg["arms"].items():
+            sub = folder / arm
+            history, leaders = [], []
+            for g in range(cfg["rounds"] + 1):
+                batch = [
+                    study_candidate(
+                        sub,
+                        cfg,
+                        key,
+                        g,
+                        i,
+                        leaders[i % len(leaders)] if leaders else None,
+                        leaders,
+                        removal,
+                        full,
+                    )
+                    for i in range(cfg["children"] if g else cfg["initial"])
+                ]
+                # Identical submitted formulas consume a slot but share deterministic evaluations.
+                unique = list({c["policy"]: c for c in batch}.values())
+                rows = evaluate_grid(
+                    sub / "development",
+                    pool,
+                    trials(unique, cfg["development"], arm, True),
+                )
+                for c in unique:
+                    subset = [r for r in rows if r["requested_policy"] == c["policy"]]
+                    if any(r["term"] == "exception" for r in subset):
+                        raise RuntimeError(
+                            next(r["error"] for r in subset if r["term"] == "exception")
+                        )
+                    if any(not r["scored"] for r in subset):
+                        # Record the observed failure. A candidate cannot benefit from missing trials.
+                        for r in subset:
+                            if not r["scored"]:
+                                r.update(
+                                    scored=True,
+                                    util=0.0,
+                                    peak_strain=r["peak_strain"] or 0.0,
+                                )
+                    history.append(summarize(c, subset, cfg))
+                leaders = sorted(
+                    {c["policy"]: c for c in history}.values(),
+                    key=lambda c: (-c["mean_util"], c["sha256"]),
+                )[: cfg["elite"]]
+                save_record(
+                    sub / f"generation-{g:02d}.json",
+                    {"history": history, "leaders": leaders},
+                )
+                print(f"{arm} generation {g}: {leaders[0]['mean_util']:.4f}", flush=True)
+            winners[arm] = leaders[0]
+            save_record(sub / "winner.json", leaders[0])
+        save_record(folder / "winner.json", winners)
+        if not final:
+            return
+        study_rows = {}
+        for arm, w in winners.items():
+            study_rows[arm] = evaluate_grid(
+                folder / arm / "heldout", pool, trials([w], test, arm, False)
+            )
+        good = sorted(
+            set(test) - {r["seed"] for rows in study_rows.values() for r in rows if not r["scored"]}
+        )
+        if len(good) < 2:
+            raise ValueError("Insufficient complete paired seeds")
+        values, stats = {}, {}
+        for arm, rows in study_rows.items():
+            values[arm] = np.asarray(
+                [mean(r["util"] for r in rows if r["seed"] == seed) for seed in good]
+            )
+            matched = [r for r in rows if r["seed"] in good]
+            stats[arm] = {
+                "util": float(values[arm].mean()),
+                "terminations": dict(Counter(r["term"] for r in rows)),
+                "mean_removals": mean(r["removals"] for r in matched),
+                "mean_actions": mean(r["steps"] for r in matched),
+            }
+        effects = {
+            k: values[a] - values[b]
+            for k, a, b in [
+                ("B-A", "B", "A"),
+                ("C-A", "C", "A"),
+                ("D-C", "D", "C"),
+                ("D-B", "D", "B"),
+            ]
+        }
+        effects["interaction"] = effects["D-C"] - effects["B-A"]
+        save_record(
+            folder / "completed.json",
+            {
+                "complete_seeds": good,
+                "arms": stats,
+                "effects": {
+                    k: {
+                        "difference_pp": float(100 * v.mean()),
+                        "bootstrap_95_pp": list(interval(100 * v)),
+                    }
+                    for k, v in effects.items()
+                },
+            },
+        )
 
 
 def main():
@@ -116,7 +248,9 @@ def main():
         os.environ.pop("LLM_API_KEY", None)
         if not key and not (args.output / "winner.json").exists():
             key = getpass.getpass("OpenAI API key (hidden): ")
-        run(args.output, json.loads(args.config.read_text()), args.workers, args.final, key)
+        cfg = json.loads(args.config.read_text())
+        study = factorial if cfg.get("study") == "feedback_removal_2x2" else run
+        study(args.output, cfg, args.workers, args.final, key)
 
 
 if __name__ == "__main__":

@@ -205,3 +205,63 @@ def test_official_endpoint_uses_no_storage_and_rejects_substitution(monkeypatch)
     monkeypatch.setattr(api, "build_opener", lambda *a: Fake())
     with pytest.raises(ValueError, match="unexpected model"):
         api.official_response("mock", "gpt-6-astra", "design")
+
+
+def test_study_fields_are_opt_in():
+    from heuristics.llm_based.validation import parse_score
+
+    parse_score("remove*strain-rehandled", study=True)
+    with pytest.raises(ValueError):
+        parse_score("remove*strain-rehandled")
+
+
+def test_factorial_end_to_end_and_resume(tmp_path, monkeypatch):
+    from pathlib import Path
+    import json
+    from optimize import factorial
+    from heuristics.llm_based import refinement
+
+    task = tmp_path / "small.json"
+    task.write_text(json.dumps({"buffer_size": 2, "boxes": [{"type": 1, "count": 3}]}))
+    cfg = json.loads(Path("configs/refinement_2x2.json").read_text())
+    cfg.update(
+        tasks=[str(task)],
+        development=[7],
+        test_count=2,
+        initial=1,
+        elite=1,
+        rounds=1,
+        children=1,
+        query_rounds=1,
+        max_steps=12,
+    )
+    calls = []
+
+    def fixture_response(key, model, prompt, schema=None, max_output=100):
+        calls.append(prompt)
+        if schema:
+            candidate = {
+                "queries": [
+                    {"episode": "small/7", "field": "steps", "step": 0, "start": [], "size": []}
+                ]
+            }
+        else:
+            candidate = {
+                "score": "20*floor+edge"
+                if "Removal enabled." not in prompt
+                else "(1-remove)*(20*floor+edge)+remove*(100-200*rehandled)",
+                "hypothesis": "Prefer floor support.",
+            }
+        return {"response_id": "fixture", "usage": {"total_tokens": 25}, "candidate": candidate}
+
+    monkeypatch.setattr(refinement, "official_response", fixture_response)
+    folder = tmp_path / "study"
+    factorial(folder, cfg, 2, True, "fixture")
+    assert len(calls) == 10
+    assert sum("Development snapshot responses:" in prompt for prompt in calls) == 2
+    assert all((folder / arm / "replay").exists() == full for arm, (_, full) in cfg["arms"].items())
+    result = json.loads((folder / "completed.json").read_text())
+    assert len(result["complete_seeds"]) == 2
+    assert result["arms"]["A"]["mean_removals"] == 0 < result["arms"]["D"]["mean_removals"]
+    factorial(folder, cfg, 2, True, "")
+    assert len(calls) == 10

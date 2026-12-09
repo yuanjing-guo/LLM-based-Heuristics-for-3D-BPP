@@ -1,0 +1,9 @@
+{
+  "study": "feedback_removal_2x2", "model": "gpt-6-astra",
+  "arms": {"A": [false, false], "B": [false, true], "C": [true, false], "D": [true, true]},
+  "initial": 5, "rounds": 5, "children": 3, "elite": 3,
+  "development": [348713,839201,111077,452633,980179],
+  "test_seed": 9122030, "test_count": 100, "max_steps": 200,
+  "max_tokens_per_arm": 320000, "query_rounds": 2,
+  "tasks": ["configs/dataset1.json","configs/dataset2.json","configs/dataset3.json"]
+}

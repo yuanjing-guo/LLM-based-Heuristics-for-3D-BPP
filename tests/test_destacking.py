@@ -204,7 +204,9 @@ def test_ollama_does_not_forward_cloud_credentials(monkeypatch):
 
 def test_lora_sample_masking():
     tokenizer = SimpleNamespace(
-        apply_chat_template=lambda *a, **k: [5, 6], encode=lambda *a, **k: [7], eos_token_id=8
+        apply_chat_template=lambda *a, **k: [5, 6],
+        encode=lambda *a, **k: [7],
+        eos_token_id=8,
     )
     rows = Path("data/lora_sft/train.jsonl").read_text().splitlines()
     assert rows
@@ -296,3 +298,35 @@ def test_deformable_unload_rebounds_and_reset_removes_strain():
             assert env.env.flex.peak_strain == 0 and not env.env.flex.solids
         finally:
             env.close()
+
+
+def test_ranked_fem_policy_rehandles_same_box(tmp_path):
+    from heuristics.llm_entry import RankedExpression
+    from evaluate import score_frozen
+    from heuristics.llm_based.refinement import query_replay
+
+    # With one visible candidate the released box re-enters after pending arrivals.
+    expr = "(1-remove)*(20*floor+edge)+remove*(100-200*rehandled)"
+    name = RankedExpression(expr, study=True, removal=True).name
+    job = dict(
+        task={"buffer_size": 1, "boxes": [{"type": 1, "count": 3}]},
+        seed=17,
+        policy=name,
+        expression=expr,
+        mode="deformable",
+        dataset="tiny",
+        study=True,
+        removal=True,
+        replay=str(tmp_path),
+        max_steps=24,
+    )
+    row = score_frozen(job)
+    assert row["scored"] and row["term"] == "success", row
+    events = json.loads((tmp_path / "steps.json").read_text())[1:]
+    removed = {r["box"] for r in events if r["action"][0] == 1}
+    assert removed and removed.issubset({r["box"] for r in events if r["action"][0] == 0})
+    for i, r in enumerate(events):
+        if r["action"][0] == 1:
+            assert any(n["box"] == r["box"] and n["action"][0] == 0 for n in events[i + 1 :])
+    result = query_replay({"tiny": tmp_path}, dict(episode="tiny", step=1, field="fields"))
+    assert result["voxel_owner"] == [25, 25, 20] and "strain" in result

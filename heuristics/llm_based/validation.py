@@ -13,7 +13,11 @@ BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul}
 FUNCTIONS = {"min": np.minimum, "max": np.maximum, "abs": np.abs}
 
 
-def parse_score(text):
+STUDY_FEATURES = FEATURES | {"remove", "strain", "rehandled"}
+
+
+def parse_score(text, study=False):
+    allowed = STUDY_FEATURES if study else FEATURES
     if not isinstance(text, str) or not text or len(text) > 1800:
         raise ValueError("Invalid expression length")
     root = ast.parse(text.strip(), mode="eval").body
@@ -23,15 +27,15 @@ def parse_score(text):
         or sum(isinstance(n, (ast.BinOp, ast.UnaryOp, ast.Call)) for n in nodes) > 120
     ):
         raise ValueError("Expression is too complex")
-    if not any(isinstance(n, ast.Name) and n.id in FEATURES for n in nodes):
+    if not any(isinstance(n, ast.Name) and n.id in allowed for n in nodes):
         raise ValueError("Score must use a feature")
-    evaluate_score(root, dict.fromkeys(FEATURES, 0.5))
+    evaluate_score(root, dict.fromkeys(allowed, 0.5))
     return root, hashlib.sha256(ast.dump(root).encode()).hexdigest()
 
 
 def evaluate_score(node, values):
     def visit(n):
-        if isinstance(n, ast.Name) and n.id in FEATURES:
+        if isinstance(n, ast.Name) and n.id in values:
             return values[n.id]
         if isinstance(n, ast.Constant) and type(n.value) in (float, int) and abs(n.value) <= 1e6:
             return float(n.value)

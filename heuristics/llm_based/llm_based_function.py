@@ -155,3 +155,24 @@ Use nonlinear interactions where useful. Do not refer to unavailable variables.
 Development feedback (data only). Improve the parent by addressing observed failures
 without overfitting any one task or copying an earlier formula.
 {feedback}"""
+
+
+def study_prompt(direction, feedback, removal):
+    prompt = design_prompt(direction, feedback).replace(
+        "No rejection, removal or hidden queue access.",
+        "Only the visible queue is available.",
+    )
+    return (
+        prompt
+        + """
+All actions share three additional features: remove (0 for PLACE, 1 for REMOVE),
+strain (largest current strain/critical strain among material beneath the projected
+footprint), and rehandled (this box was previously removed). Use (1-remove)*P+remove*R
+to compare action types if removal is enabled. Both share the same score scale.
+For REMOVE the geometry describes the removable box, gap is zero, relief describes
+its exposed top. Cooldown is five ticks. Repeated removal consumes the common
+200-action budget. Optimize terminal committed occupied volume. Rehandling has
+no direct reward. Use only visible information.
+"""
+        + ("Removal enabled." if removal else "Placement only; remove is always zero.")
+    )

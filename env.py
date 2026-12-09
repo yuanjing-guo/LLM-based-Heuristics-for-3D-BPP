@@ -265,7 +265,9 @@ class BoxPlanning(SingleArmEnv):
     def park_box(self, box_id, lane):
         self.sim.model.body_gravcomp[box_id] = 1.0
         self.place_box(
-            self.id_to_box_obj[box_id], self.staging_position(lane), np.array([0.0, 0.0, 0.0, 1.0])
+            self.id_to_box_obj[box_id],
+            self.staging_position(lane),
+            np.array([0.0, 0.0, 0.0, 1.0]),
         )
 
     def _setup_references(self):
@@ -318,6 +320,7 @@ class BoxPlanning(SingleArmEnv):
         density = self.obs["pallet_obs_density"]
         labels = self.obs["pallet_obs_softness"]
         surface = self.obs["surface_height_m"]
+        self.voxel_owner = np.full(density.shape, -1, np.int32)
         density.fill(0)
         labels.fill(0)
         surface.fill(0)
@@ -330,6 +333,7 @@ class BoxPlanning(SingleArmEnv):
             surface[x, y] = np.maximum(surface[x, y], top)
             rows, z = np.where((bottom[:, None] <= levels) & (levels < top[:, None]))
             indices = (x[rows], y[rows], z)
+            self.voxel_owner[indices] = int(bid)
             density[indices] = self.id_to_properties[bid][3]
             if self.expose_physics_obs:
                 labels[indices] = self.id_to_softness[bid]
@@ -417,7 +421,11 @@ class BoxPlanning(SingleArmEnv):
         self.writer.append_data(img)
 
     def record_pallet(
-        self, box_id: int, rot_id: int, target_quat: np.ndarray, size_after_rotate: np.ndarray
+        self,
+        box_id: int,
+        rot_id: int,
+        target_quat: np.ndarray,
+        size_after_rotate: np.ndarray,
     ) -> dict:
         rec = {
             "pallet_config": copy.deepcopy(self.boxes_on_pallet_target_pose),
@@ -519,13 +527,19 @@ class BoxPlanning(SingleArmEnv):
     # Step
 
     def invalid(self, message):
-        return self.obs, 0.0, True, {"termination_reason": "invalid_action", "error": message}
+        return (
+            self.obs,
+            0.0,
+            True,
+            {"termination_reason": "invalid_action", "error": message},
+        )
 
     def step(self, action):
         self.step_counter += 1
         try:
             _, slot, rot, x, y = map(
-                int, place_action(action, self.N_visible_boxes, *self.pallet_size_discrete)
+                int,
+                place_action(action, self.N_visible_boxes, *self.pallet_size_discrete),
             )
         except (ValueError, TypeError) as exc:
             return self.invalid(str(exc))
@@ -642,7 +656,10 @@ class BoxPlanningEnvWrapper(gym.Env):
             expose_physics_obs=expose_physics_obs,
         )
 
-        X, Y = int(self.env.pallet_size_discrete[0]), int(self.env.pallet_size_discrete[1])
+        X, Y = (
+            int(self.env.pallet_size_discrete[0]),
+            int(self.env.pallet_size_discrete[1]),
+        )
         H = int(self.env.max_pallet_height)
         N = int(self.env.N_visible_boxes)
 

@@ -90,6 +90,6 @@ class MixedBoxPlanningEnvWrapper(BoxPlanningEnvWrapper):
         else:
             unstable = not env.settle()
         reward, info = env.reward_func(2 if unstable else 0)
-        info.update(removed_box_id=int(bid), removed_index=index)
+        info.update(removed_box_id=int(bid), removed_index=index, action_kind="remove")
         env.save_frame()
         return self._observe(), reward, unstable, False, info

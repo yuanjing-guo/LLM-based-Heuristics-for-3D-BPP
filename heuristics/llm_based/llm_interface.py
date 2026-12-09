@@ -33,11 +33,11 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def official_response(key, model, prompt, timeout=300):
+def official_response(key, model, prompt, timeout=300, *, schema=None, max_output=3500):
     """Send only the design brief and aggregate development feedback."""
     if not key:
         raise ValueError("An OpenAI API key is required")
-    schema = {
+    schema = schema or {
         "type": "object",
         "properties": {k: {"type": "string"} for k in ("hypothesis", "score")},
         "required": ["hypothesis", "score"],
@@ -47,9 +47,14 @@ def official_response(key, model, prompt, timeout=300):
         "model": model,
         "input": prompt,
         "store": False,
-        "max_output_tokens": 3500,
+        "max_output_tokens": max_output,
         "text": {
-            "format": {"type": "json_schema", "name": "ranking", "strict": True, "schema": schema}
+            "format": {
+                "type": "json_schema",
+                "name": "ranking",
+                "strict": True,
+                "schema": schema,
+            }
         },
     }
     req = Request(

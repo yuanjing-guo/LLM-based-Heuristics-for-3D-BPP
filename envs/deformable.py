@@ -164,6 +164,22 @@ class FlexScene:
     def vertices(self):
         return self.data.flexvert_xpos.reshape(len(self.solids), -1, 3)
 
+    def replay_mesh(self):
+        """Return the solver state, including uncommitted failed placements."""
+        valid = self.failure != "simulation_error"
+        fields = {
+            "solver_valid": np.asarray(valid),
+            "solver_ids": np.asarray(list(self.solids), dtype=int),
+        }
+        if valid and self.solids:
+            fields.update(
+                vertices=self.vertices.copy(),
+                rest=self.rest.copy(),
+                elements=self.elements.copy(),
+            )
+            fields["strain"] = np.asarray([self.strains.get(bid, 0.0) for bid in self.solids])
+        return fields
+
     def columns(self, shape, pitch):
         for bid, points in zip(self.solids, self.vertices):
             yield bid, mesh_columns(points, self.shell, shape, pitch, FLEX_RADIUS)
