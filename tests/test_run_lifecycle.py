@@ -36,7 +36,8 @@ def test_prompt_uses_current_episode_and_reuses_policy(monkeypatch):
     policy.prepare(context)
     policy.prepare(dict(context, seed=2))
     assert len(prompts) == 1
-    assert "physics_mode=soft" in prompts[0] and "first feasible" in prompts[0]
+    assert "physics_mode=soft" in prompts[0] and "Rank all legal placements" in prompts[0]
+    assert "first feasible" not in prompts[0]
     assert policy({}).shape == (policy.action_dim(),)
     policy.regenerate("Prioritize lower placements.")
     assert "first feasible" not in prompts[1]

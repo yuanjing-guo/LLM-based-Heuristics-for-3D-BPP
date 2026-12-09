@@ -1,0 +1,14 @@
+{
+  "model": "gpt-6-astra",
+  "initial": 5,
+  "rounds": 5,
+  "children": 3,
+  "elite": 3,
+  "max_requests": 30,
+  "development": [348713, 839201, 111077, 452633, 980179],
+  "test_seed": 12092026,
+  "test_count": 100,
+  "tasks": ["configs/dataset1.json", "configs/dataset2.json", "configs/dataset3.json"],
+  "baselines": ["before_training_soft_v2", "worker_guidance_simple_soft_v2",
+                "worker_guidance_specific_soft_v2", "expert_guidance_soft_v2"]
+}

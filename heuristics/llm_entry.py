@@ -124,3 +124,72 @@ class MixedLLMHeuristic(LLMBasedHeuristic):
 
     def _encode(self, action):
         return np.asarray(action)
+
+
+class RankedExpression(BaseHeuristic):
+    """Select a legal action using a frozen, validated model-generated expression."""
+
+    def __init__(self, expression):
+        super().__init__()
+        from heuristics.llm_based.validation import parse_score
+
+        self.tree, self.policy_sha256 = parse_score(expression)
+        self.name = "astra_" + self.policy_sha256[:12]
+
+    def __call__(self, obs):
+        from numpy.lib.stride_tricks import sliding_window_view
+
+        from envs.geometry import heights
+        from heuristics.llm_based.validation import evaluate_score
+
+        pallet = obs["pallet_obs_density"]
+        top = heights(pallet)
+        surface = obs.get("surface_height_m", top * self.bin_size)
+        soft = obs["pallet_obs_softness"] > 0.5
+        buried = soft.any(axis=2)
+        top_soft = np.take_along_axis(soft, np.maximum(top - 1, 0)[..., None], axis=2)[..., 0]
+        fill = np.count_nonzero(pallet) / pallet.size
+        best, action = -np.inf, None
+        cache = {}
+        for slot, rotation, dims, x, y, z in self.candidates(obs):
+            dx, dy, dz = dims
+            if dims not in cache:
+
+                def patch(field):
+                    return sliding_window_view(field, (dx, dy))[x, y]
+
+                local = patch(top)
+                supported = local == z[:, None, None]
+                cache[dims] = {
+                    "volume": dx * dy * dz / 512,
+                    "area": dx * dy / 64,
+                    "floor": (z == 0).astype(float),
+                    "z": z / self.H,
+                    "height": dz / self.H,
+                    "support": supported.mean((1, 2)),
+                    "weak": (supported & patch(top_soft)).mean((1, 2)),
+                    "buried": patch(buried).mean((1, 2)),
+                    "relief": np.ptp(patch(surface), axis=(1, 2)) * 100,
+                    "gap": (z - local.mean((1, 2))) / self.H,
+                    "edge": np.sum([x == 0, y == 0, x + dx == self.X, y + dy == self.Y], axis=0)
+                    / 4,
+                    "center": abs((x + dx / 2) / self.X - 0.5) + abs((y + dy / 2) / self.Y - 0.5),
+                    "fill": fill,
+                }
+            mass = (
+                float(self.get_slot_props(obs, slot)[3]) * 1000 * np.prod(dims) * self.bin_size**3
+            )
+            features = dict(
+                cache[dims],
+                mass=mass,
+                pressure=mass * 25 / (dx * dy),
+                soft=float(self.slot_physics(obs, slot)[0] > 0.5),
+            )
+            scores = np.broadcast_to(evaluate_score(self.tree, features), x.shape)
+            i = int(np.argmax(scores))
+            if scores[i] > best:
+                best = scores[i]
+                action = (slot, rotation, int(x[i]), int(y[i]))
+        if action is None:
+            raise NoFeasiblePlacement
+        return action

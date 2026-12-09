@@ -1,0 +1,207 @@
+"""Offline checks for generated ranking policies, paid-call reuse and paired evaluation."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from core.context import task_scope
+from evaluate import score_frozen
+from heuristics.llm_based import refinement as ref
+from heuristics.llm_based.validation import evaluate_score, parse_score
+from heuristics.llm_entry import RankedExpression
+from optimize import split_seeds
+
+
+def config():
+    return json.loads(Path("configs/refinement.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "__import__('os')",
+        "np.load(mass)",
+        "mass / 0",
+        "mass ** 10",
+        "abs.__globals__",
+        "mass[1]",
+        "1e309 + volume",
+        "open(mass)",
+        "1",
+        "mass+" * 130 + "mass",
+    ],
+)
+def test_expression_never_executes_python(expr):
+    with pytest.raises((ValueError, SyntaxError)):
+        parse_score(expr)
+
+
+def test_expression_and_replay():
+    root, digest = parse_score("max(0, volume-2*weak)")
+    assert digest == parse_score("max(0,volume - 2 * weak)")[1]
+    result = evaluate_score(root, {"volume": np.array([0.5, 0.1]), "weak": np.array([0.2, 0.3])})
+    np.testing.assert_allclose(result, [0.1, 0])
+
+
+def test_generation_budget_and_resume(monkeypatch, tmp_path):
+    cfg = dict(config(), initial=1, max_requests=1)
+
+    def generate(key, model, prompt):
+        assert key == "mock-only" and model == "gpt-6-astra"
+        return {
+            "response_id": "r1",
+            "model": model,
+            "usage": {"total_tokens": 12},
+            "candidate": {"score": "volume-z", "hypothesis": "Prefer large low boxes."},
+        }
+
+    monkeypatch.setattr(ref, "official_response", generate)
+    first = ref.generate_batch(tmp_path, cfg, "mock-only", 0, [], set())
+    monkeypatch.setattr(ref, "official_response", lambda *a: pytest.fail("Repeated API call"))
+    assert first == ref.generate_batch(tmp_path, cfg, "", 0, [], set())
+    assert "mock-only" not in next(tmp_path.glob("request*json")).read_text()
+    with pytest.raises(RuntimeError, match="budget"):
+        ref.request_candidate(tmp_path, "", cfg, "other", "")
+
+
+def test_development_and_test_split():
+    cfg = config()
+    assert len(set(split_seeds(cfg))) == 100
+    with pytest.raises(ValueError):
+        split_seeds(dict(cfg, development=split_seeds(cfg)[:1]))
+
+
+def test_frozen_episode_has_diagnostics_and_no_fallback(tmp_path):
+    with task_scope({"boxes": [{"type": 1, "count": 1}]}):
+        candidate = RankedExpression("volume-z")
+    job = {
+        "policy": candidate.name,
+        "expression": "volume-z",
+        "mode": "deformable",
+        "task": {"boxes": [{"type": 1, "count": 1}]},
+        "dataset": "dataset1",
+        "seed": 13,
+    }
+    with ThreadPoolExecutor(1) as pool:
+        rows = ref.evaluate_grid(tmp_path, pool, [job])
+        assert rows == ref.evaluate_grid(tmp_path, pool, [job])
+    row = rows[0]
+    assert row["scored"] and not row["fallback_reason"] and row["term"] == "success"
+    assert row["last_actions"][0]["mass_kg"] == pytest.approx(0.108)
+    with pytest.raises(ValueError):
+        score_frozen(dict(job, expression="mass"))
+
+
+def test_missing_trial_or_mixed_digest_cannot_win():
+    cfg = dict(config(), development=[1], tasks=["configs/dataset1.json"])
+    c = {"policy": "p", "sha256": "d"}
+    with pytest.raises(ValueError, match="Incomplete"):
+        ref.summarize(c, [], cfg)
+    with pytest.raises(ValueError, match="Unscored"):
+        ref.summarize(
+            c,
+            [
+                {
+                    "seed": 1,
+                    "dataset": "dataset1",
+                    "requested_policy": "p",
+                    "scored": True,
+                    "physics_mode": "deformable",
+                    "policy_sha256": "other",
+                }
+            ],
+            cfg,
+        )
+
+
+def test_deterministic_feedback():
+    a = {"policy": "p", "tasks": {"x": 1, "a": 2}}
+    b = json.loads(json.dumps(a, sort_keys=True))
+    assert ref.feedback_for(a, [a]) == ref.feedback_for(b, [b])
+
+
+def test_study_round_trip_and_final_split(tmp_path, monkeypatch):
+    from xml.etree import ElementTree
+
+    from optimize import run
+
+    cfg = dict(
+        config(),
+        initial=1,
+        children=1,
+        rounds=1,
+        elite=1,
+        development=[19],
+        test_count=2,
+        tasks=["configs/dataset1.json"],
+        baselines=["before_training_soft_v2"],
+    )
+    calls = []
+
+    def fake(key, model, prompt):
+        calls.append(prompt)
+        return {
+            "response_id": str(len(calls)),
+            "model": model,
+            "usage": {"total_tokens": 10},
+            "candidate": {
+                "score": "volume" if len(calls) == 1 else "volume-z",
+                "hypothesis": "test",
+            },
+        }
+
+    def grid(folder, pool, jobs):
+        rows = []
+        for j in jobs:
+            name = j["policy"]
+            digest = parse_score(j["expression"])[1] if j["expression"] else None
+            rows.append(
+                {
+                    "requested_policy": name,
+                    "actual_policy": name,
+                    "scored": True,
+                    "dataset": j["dataset"],
+                    "seed": j["seed"],
+                    "physics_mode": j["mode"],
+                    "peak_strain": 0.05,
+                    "policy_sha256": digest,
+                    "term": "success",
+                    "util": 0.6 if j["expression"] == "volume-z" else 0.4,
+                    "n_boxes": 10,
+                    "last_actions": [],
+                    "episode_seconds": 1.0,
+                }
+            )
+        return rows
+
+    monkeypatch.setattr(ref, "official_response", fake)
+    monkeypatch.setattr("optimize.evaluate_grid", grid)
+    run(tmp_path, cfg, 1, True, "private")
+    assert len(calls) == 2 and "worst_term" in calls[1]
+    assert json.loads((tmp_path / "winner.json").read_text())["expression"] == "volume-z"
+    assert len((tmp_path / "episodes.jsonl").read_text().splitlines()) == 8
+    for name in ["termination.svg", "utilization.svg"]:
+        ElementTree.parse(tmp_path / name)
+    run(tmp_path, cfg, 1, True, "")
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="definition changed"):
+        run(tmp_path, dict(cfg, development=[11]), 1, False, "")
+
+
+def test_official_endpoint_uses_no_storage_and_rejects_substitution(monkeypatch):
+    import io
+
+    from heuristics.llm_based import llm_interface as api
+
+    class Fake:
+        def open(self, request, timeout):
+            assert request.full_url == "https://api.openai.com/v1/responses"
+            assert json.loads(request.data)["store"] is False
+            return io.BytesIO(b'{"model":"other","status":"completed"}')
+
+    monkeypatch.setattr(api, "build_opener", lambda *a: Fake())
+    with pytest.raises(ValueError, match="unexpected model"):
+        api.official_response("mock", "gpt-6-astra", "design")

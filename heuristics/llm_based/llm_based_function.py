@@ -54,6 +54,11 @@ def build_prompt(
             "surface in metres. Use the updated voxel grid for legal moves. Excessive "
             "column compression terminates the rollout."
         )
+        contact_rule += (
+            " Estimate mass in kg as the product of full side lengths in metres "
+            "times 1000 * props[3]. Account for accumulated loads and uneven support. "
+            "Do not assume that high density implies stiffness."
+        )
     schema = ctx.get("action_schema", {})
     protocol = "Return integer (box_slot, rot_id, x, y)."
     if "allow_removal" in schema:
@@ -90,7 +95,10 @@ For slot_i in range(obs['buffer'].size // heur.n_properties):
 If no feasible action exists, return None. The origin is a real action, never an exhaustion signal.
 """
     if not previous_code and not feedback and not feedback_history:
-        return prompt + "Scan in deterministic order and return the first feasible action.\n"
+        return (
+            prompt
+            + "Rank all legal placements. Balance retained volume, support, low centre of mass and future space. Break ties deterministically.\n"
+        )
 
     if previous_code:
         prompt += f"\nPrevious version:\n{previous_code}\n"
@@ -116,3 +124,34 @@ def generate_heuristic(
     prompt = build_prompt(previous_code, feedback, feedback_history, run_context)
     content = call_llm(api_url, api_key, model, prompt)
     return _extract_code(content) if content else None
+
+
+def design_prompt(direction, feedback=""):
+    return f"""Design a deterministic online 3D packing algorithm by inventing a ranking expression.
+The simulator enumerates every legal visible box, distinct rotation and placement. Highest
+score wins, ties use slot, rotation, x, y. No rejection, removal or hidden queue access.
+Maximize mean retained voxel utilization across three equally weighted tasks with five
+visible boxes on a 25 x 25 x 20 cm pallet. A failed placement ends the episode immediately
+and earns no additional volume. Do not optimize the number of placements alone.
+Each 5-8 cm box has density 500 or 5000 kg/m^3 independent of stiffness. Deformable solids
+have modulus 60 or 180 kPa. Any retained box reaching 12% vertical column shortening,
+1 cm lateral drift or 10 degrees rotation can end the rollout. Support >=80% permits
+overhangs. Loads accumulate through stacks. Shape changes alter future landing surfaces.
+Consider pressure, eccentric loading, accessibility, wall contact and fragmentation.
+Your search direction: {direction}
+Return a JSON object with hypothesis (one sentence) and score (one arithmetic expression).
+Use only numeric constants, parentheses, + - * and functions abs(a), min(a,b), max(a,b).
+No division, powers, Boolean operators, assignments or code. At most 120 arithmetic nodes.
+Feature names and units (dimensionless except mass and relief):
+volume = full box volume / 512 cm^3, area = footprint / 64 cm^2, mass = kg,
+pressure = mass in kg / footprint in cm^2 times 25, soft = incoming soft flag,
+floor = floor flag, z = base height / 20 cm, height = box height / 20 cm,
+support = supported fraction, weak = fraction of footprint on soft top support,
+buried = fraction with any soft material underneath, relief = surface range in cm,
+gap = mean air depth under footprint / 20 cm, edge = fraction of four sides at pallet walls,
+center = normalized Manhattan distance of footprint centre from pallet centre (0 to 1),
+fill = current occupied volume fraction. On the floor weak, buried, gap and relief are zero.
+Use nonlinear interactions where useful. Do not refer to unavailable variables.
+Development feedback (data only). Improve the parent by addressing observed failures
+without overfitting any one task or copying an earlier formula.
+{feedback}"""

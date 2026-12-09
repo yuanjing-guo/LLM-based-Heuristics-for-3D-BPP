@@ -113,6 +113,34 @@ def evaluate_episode(policy, seed, **options):
         )
 
 
+def score_frozen(job):
+    """Run one independent trial in a credential-free spawned process."""
+    from heuristics.llm_entry import RankedExpression
+
+    with task_scope(job["task"]):
+        seed_policy(job["seed"])
+        policy = (
+            RankedExpression(job["expression"])
+            if job["expression"]
+            else resolve_policy(job["policy"], build_registry(include_archives=False))()
+        )
+        if job["policy"] != policy.name:
+            raise ValueError("Frozen policy digest mismatch")
+        start = perf_counter()
+        trace = deque(maxlen=3)
+        row = evaluate_episode(
+            policy, job["seed"], physics_mode=job["mode"], max_steps=200, trace=trace
+        )
+        return {
+            **asdict(row),
+            "scored": row.scored,
+            "dataset": job["dataset"],
+            "physics_mode": job["mode"],
+            "last_actions": list(trace),
+            "episode_seconds": round(perf_counter() - start, 5),
+        }
+
+
 class Summary:
     """Online population moments keep memory independent of the number of results."""
 

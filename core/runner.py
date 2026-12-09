@@ -77,6 +77,7 @@ def run_episode_once(
     *,
     environment=None,
     verbose=False,
+    trace=None,
 ) -> EpisodeResult:
     """A supplied headless environment is reset here and closed by its owner."""
     if max_steps <= 0 or seed < 0:
@@ -94,6 +95,7 @@ def run_episode_once(
     try:
         obs, _ = env.reset(seed=seed)
         if hasattr(env, "env"):
+            env.env.trace_enabled = trace is not None
             env.env.verbose = verbose
             env.env.record_transitions = False
         # Simulator construction can also consume global random numbers.
@@ -119,6 +121,8 @@ def run_episode_once(
                 step -= 1
                 break
             obs, _, terminated, truncated, info = env.step(action)
+            if trace is not None and "trace" in info:
+                trace.append(info["trace"])
             reason = info.get("termination_reason")
             # An invalid slot leaves the state unchanged, so retrying can loop forever.
             if terminated or reason in (4, "invalid_slot", "invalid_action"):

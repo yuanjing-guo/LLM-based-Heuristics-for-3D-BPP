@@ -544,6 +544,11 @@ class BoxPlanning(SingleArmEnv):
         if not self.feasibility.supported(pallet, x, y, dx, dy, z):
             return self.invalid("Insufficient support")
 
+        if getattr(self, "trace_enabled", False):
+            patch = pallet[x : x + dx, y : y + dy]
+            labels = self.obs["pallet_obs_softness"][x : x + dx, y : y + dy]
+            support = float(np.mean(patch[:, :, z - 1] > 0)) if z else 1.0
+            weak = float(np.mean(labels[:, :, z - 1] > 0.5)) if z else 0.0
         quat = quat_xyzw_from_order(rot)
         if self.flex is not None:
             try:
@@ -593,6 +598,20 @@ class BoxPlanning(SingleArmEnv):
             box_weight_kg=float(np.prod(size * self.bin_size) * density * 1000),
             chosen_discrete=dict(box_buffer_index=slot, rot_id=rot, x=x, y=y, z=z),
         )
+        if getattr(self, "trace_enabled", False):
+            info["trace"] = {
+                "action": [slot, rot, x, y, z],
+                "size_cm": [dx, dy, dz],
+                "mass_kg": round(info["box_weight_kg"], 4),
+                "softness": label,
+                "support": round(support, 3),
+                "soft_support": round(weak, 3),
+                "box": int(bid),
+                "failure_box": info.get("failure_box"),
+                "max_current_strain": round(
+                    max(info.get("box_strains", {}).values(), default=0), 5
+                ),
+            }
         if stable:
             info["footprint"] = footprint
         if self.verbose:

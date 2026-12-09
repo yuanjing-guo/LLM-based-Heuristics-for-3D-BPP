@@ -94,3 +94,14 @@ class ArchivedHeuristic(BaseHeuristic):
         pass
 
     return out_path
+
+
+def save_record(path, record):
+    """Publish a complete JSON checkpoint atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(record, stream, sort_keys=True, allow_nan=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)

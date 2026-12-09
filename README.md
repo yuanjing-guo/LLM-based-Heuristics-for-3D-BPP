@@ -78,6 +78,18 @@ docker compose run --rm benchmark python evaluate.py \
   --seeds 11 19 --workers 2
 ```
 
+## Astra refinement
+
+```bash
+python optimize.py --workers 8 --output results/astra --final
+```
+
+- Supply `OPENAI_API_KEY` to the parent process or enter it at the hidden prompt. The optimizer calls the official Responses endpoint with `gpt-6-astra` and `store=false`. A fresh run makes paid requests. The [configuration](configs/refinement.json) caps attempts at 30.
+- Astra designs arithmetic ranking expressions over legal placements. The [interpreter](heuristics/llm_based/validation.py) accepts bounded arithmetic, min, max and abs. It cannot execute generated Python. The optimizer never substitutes a fallback policy.
+- Five initial scores compete on 15 paired FEM episodes each. Each of five rounds revises the top three using per-task failures and the last three placements of the worst trial. Select by mean retained utilization over 300 development episodes, resolving ties by expression digest.
+- `--final` freezes the winner before comparing it with four baselines across 100 disjoint seeds, three tasks and two physics modes (3,000 trials). Omit the flag for development only. Repeat the command with the same output directory to resume.
+- The output includes request usage, hypotheses, expressions, lineage, per-trial checkpoints, CSV summaries, paired sign-flip tests with Holm correction and SVG plots. Paired contrasts average tasks within seed. Never select algorithms using held-out results.
+
 ## Live generation and training
 
 - Set `LLM_API_URL`, `LLM_MODEL` and, when needed, `LLM_API_KEY` in the host environment. Use a container-reachable chat completion endpoint or Ollama's `/api/generate`. Recreate the web service to load changed variables.
