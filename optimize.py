@@ -125,10 +125,24 @@ def factorial(folder, cfg, workers, final, key):
                 )
             yield j
 
+    fixed = cfg.get("fixed_placement")
+    if cfg.get("study") == "fixed_b_removal":
+        from heuristics.llm_based.validation import parse_score
+
+        if not fixed or cfg["arms"] != {"B": [False, False], "D": [True, True]}:
+            raise ValueError("Fixed-placement study requires the B/D comparison")
+        _, digest = parse_score(fixed["expression"], study=True)
+        if digest != fixed["sha256"] or fixed["policy"] != "astra_" + digest[:12]:
+            raise ValueError("Frozen placement digest mismatch")
+
     winners = {}
     with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")) as pool:
         for arm, (removal, full) in cfg["arms"].items():
             sub = folder / arm
+            if fixed and not removal:
+                winners[arm] = fixed
+                save_record(sub / "winner.json", fixed)
+                continue
             history, leaders = [], []
             for g in range(cfg["rounds"] + 1):
                 batch = [
@@ -204,16 +218,14 @@ def factorial(folder, cfg, workers, final, key):
                 "mean_removals": mean(r["removals"] for r in matched),
                 "mean_actions": mean(r["steps"] for r in matched),
             }
-        effects = {
-            k: values[a] - values[b]
-            for k, a, b in [
-                ("B-A", "B", "A"),
-                ("C-A", "C", "A"),
-                ("D-C", "D", "C"),
-                ("D-B", "D", "B"),
-            ]
-        }
-        effects["interaction"] = effects["D-C"] - effects["B-A"]
+        contrasts = (
+            [("D-B", "D", "B")]
+            if fixed
+            else [("B-A", "B", "A"), ("C-A", "C", "A"), ("D-C", "D", "C"), ("D-B", "D", "B")]
+        )
+        effects = {k: values[a] - values[b] for k, a, b in contrasts}
+        if not fixed:
+            effects["interaction"] = effects["D-C"] - effects["B-A"]
         save_record(
             folder / "completed.json",
             {
@@ -249,7 +261,9 @@ def main():
         if not key and not (args.output / "winner.json").exists():
             key = getpass.getpass("OpenAI API key (hidden): ")
         cfg = json.loads(args.config.read_text())
-        study = factorial if cfg.get("study") == "feedback_removal_2x2" else run
+        study = (
+            factorial if cfg.get("study") in {"feedback_removal_2x2", "fixed_b_removal"} else run
+        )
         study(args.output, cfg, args.workers, args.final, key)
 
 

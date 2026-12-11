@@ -515,6 +515,11 @@ def study_candidate(folder, cfg, key, generation, index, parent, leaders, remova
 
     feedback = feedback_for(parent, leaders) if parent else ""
     prompt = study_prompt(DIRECTIONS[(generation + index) % len(DIRECTIONS)], feedback, removal)
+    fixed = cfg.get("fixed_placement")
+    if fixed:
+        from heuristics.llm_based.llm_based_function import fixed_removal_prompt
+
+        prompt += fixed_removal_prompt(fixed["expression"])
     slot = folder / "requests" / f"g{generation}-p{index}"
 
     def request(label, brief, schema=None, limit=3500):
@@ -594,11 +599,20 @@ Step k shows committed state after action k and separate solver response, even o
                 results, sort_keys=True, separators=(",", ":")
             )
     reply = request("formula", prompt)
-    _, digest = parse_score(reply["score"], study=True)
+    expression = reply["score"]
+    if fixed:
+        parse_score(expression, study=True)
+        expression = f"(1-remove)*({fixed['expression']})+remove*({expression})"
+    _, digest = parse_score(expression, study=True)
     return {
         "policy": "astra_" + digest[:12],
         "sha256": digest,
-        "expression": reply["score"],
+        "expression": expression,
+        **(
+            {"removal_expression": reply["score"], "placement_sha256": fixed["sha256"]}
+            if fixed
+            else {}
+        ),
         "hypothesis": reply["hypothesis"],
         "generation": generation,
         "parent": parent["policy"] if parent else None,

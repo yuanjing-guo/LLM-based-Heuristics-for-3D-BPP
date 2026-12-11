@@ -1,0 +1,40 @@
+{
+  "study": "fixed_b_removal",
+  "model": "gpt-6-astra",
+  "arms": {
+    "B": [
+      false,
+      false
+    ],
+    "D": [
+      true,
+      true
+    ]
+  },
+  "initial": 5,
+  "rounds": 5,
+  "children": 3,
+  "elite": 3,
+  "development": [
+    348713,
+    839201,
+    111077,
+    452633,
+    980179
+  ],
+  "test_seed": 11122026,
+  "test_count": 100,
+  "max_steps": 200,
+  "max_tokens_per_arm": 320000,
+  "query_rounds": 2,
+  "tasks": [
+    "configs/dataset1.json",
+    "configs/dataset2.json",
+    "configs/dataset3.json"
+  ],
+  "fixed_placement": {
+    "policy": "astra_9ad6794b660b",
+    "expression": "(10+3*fill)*volume+1.8*area*support+2.5*floor+(1.2+1.5*(1-fill))*edge+0.5*center*floor+1.5*mass*floor-3.5*z-1.8*height-2.5*soft*area*max(0,0.65-fill-z)-7*gap-0.6*relief-(1-support)*(16+8*strain+8*pressure+3*relief)-3*mass*z*(center*(1-edge)+2*(1-support))-(30+90*fill)*max(0,strain+pressure*(0.35+max(weak,buried))*(1+0.8*z+2*(1-support)+0.1*relief)+0.16*mass*buried-0.65)-8*max(0,mass-0.9)*max(weak,buried)*(1+z)-10*min(max(0,1-z-height),max(0,z+height-0.75))",
+    "sha256": "9ad6794b660bdd0996da48f1025e2f32f5d426a36b3257f7320f92562b26fa26"
+  }
+}

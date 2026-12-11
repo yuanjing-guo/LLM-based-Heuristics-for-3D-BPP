@@ -265,3 +265,43 @@ def test_factorial_end_to_end_and_resume(tmp_path, monkeypatch):
     assert result["arms"]["A"]["mean_removals"] == 0 < result["arms"]["D"]["mean_removals"]
     factorial(folder, cfg, 2, True, "")
     assert len(calls) == 10
+
+
+def test_fixed_placement_generation_and_paired_evaluation(tmp_path, monkeypatch):
+    from optimize import factorial
+    from heuristics.llm_based import refinement
+    from heuristics.llm_based.validation import STUDY_FEATURES
+
+    cfg = json.loads(Path("configs/refinement_fixed_b.json").read_text())
+    task = tmp_path / "small.json"
+    task.write_text(json.dumps({"buffer_size": 2, "boxes": [{"type": 1, "count": 3}]}))
+    cfg.update(
+        tasks=[str(task)], development=[7], test_count=2, initial=1, elite=1, rounds=0, max_steps=8
+    )
+    calls = []
+
+    def fixture(key, model, prompt, **kwargs):
+        calls.append(prompt)
+        return {
+            "response_id": "fixture",
+            "usage": {"total_tokens": 25},
+            "candidate": {"score": "100-200*rehandled", "hypothesis": "Remove once."},
+        }
+
+    monkeypatch.setattr(refinement, "official_response", fixture)
+    folder = tmp_path / "study"
+    factorial(folder, cfg, 2, True, "fixture")
+    assert len(calls) == 1 and "Return R alone" in calls[0]
+    winners = json.loads((folder / "winner.json").read_text())
+    assert winners["B"] == cfg["fixed_placement"]
+    place = parse_score(winners["B"]["expression"], study=True)[0]
+    mixed = parse_score(winners["D"]["expression"], study=True)[0]
+    rng = np.random.default_rng(42)
+    features = {k: rng.uniform(size=120) for k in STUDY_FEATURES}
+    features["remove"] = 0
+    np.testing.assert_array_equal(evaluate_score(place, features), evaluate_score(mixed, features))
+    features["remove"] = 1
+    np.testing.assert_allclose(evaluate_score(mixed, features), 100 - 200 * features["rehandled"])
+    assert set(json.loads((folder / "completed.json").read_text())["effects"]) == {"D-B"}
+    factorial(folder, cfg, 2, True, "")
+    assert len(calls) == 1

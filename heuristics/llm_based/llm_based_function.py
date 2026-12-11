@@ -176,3 +176,17 @@ no direct reward. Use only visible information.
 """
         + ("Removal enabled." if removal else "Placement only; remove is always zero.")
     )
+
+
+def fixed_removal_prompt(placement):
+    return f"""
+The PLACE score is immutable:
+{placement}
+Design only the scalar REMOVE score R. The evaluator combines the fixed placement
+score P and your R as (1-remove)*P+remove*R. Return R alone in the score field.
+Use at most 25 arithmetic operations and 400 characters for R. Rank removal
+on P's numerical scale. Removal consumes an action and temporarily loses
+committed volume. With no legal placement the highest-scoring legal removal
+is executed even if negative; a negative score cannot stop the episode.
+Aim for removals that enable useful repacking or reduce loading risk.
+"""
