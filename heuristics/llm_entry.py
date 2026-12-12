@@ -145,12 +145,18 @@ class RankedExpression(BaseHeuristic):
         self.mixed = study
         self.allow_removal = removal
         self.gate = None
+        self.delta = None
         if residual is not None:
-            from heuristics.llm_based.validation import parse_residual
+            from heuristics.llm_based.validation import parse_joint, parse_residual
 
             if not study or not removal:
                 raise ValueError("Residual policies require mixed actions")
-            self.gate, self.rank, self.policy_sha256 = parse_residual(self.policy_sha256, residual)
+            if "delta" in residual:
+                self.delta, self.gate, self.rank, self.policy_sha256 = parse_joint(
+                    self.policy_sha256, residual
+                )
+            else:
+                self.gate, self.rank, self.policy_sha256 = parse_residual(self.policy_sha256, residual)
         self.max_steps = max_steps
         self.reset()
         self.name = "astra_" + self.policy_sha256[:12]
@@ -159,6 +165,10 @@ class RankedExpression(BaseHeuristic):
         self.rehandled = set()
         self.steps = 0
         self.removals = 0
+        self.first_deviation = None
+        self.first_place_change = None
+        self.first_proactive_removal = None
+        self.proactive_removals = 0
 
     def __call__(self, obs):
         from numpy.lib.stride_tricks import sliding_window_view
@@ -180,6 +190,14 @@ class RankedExpression(BaseHeuristic):
                 strain[owners == bid] = ratio
             column_strain = strain.max(axis=2)
         best, action = -np.inf, None
+        base_best, base_action = -np.inf, None
+        if self.delta is not None:
+            feasible_slots = set()
+            visible_max = max(
+                (np.prod(self.props_to_size_bins(self.get_slot_props(obs, slot))) / 512
+                 for slot in range(self.N) if not self.slot_is_empty(obs, slot)),
+                default=0.0,
+            )
         cache = {}
         for slot, rotation, dims, x, y, z in self.candidates(obs):
             dx, dy, dz = dims
@@ -226,6 +244,18 @@ class RankedExpression(BaseHeuristic):
                     rehandled=float(int(obs["front_ids"][slot]) in self.rehandled),
                 )
             scores = np.broadcast_to(evaluate_score(self.tree, features), x.shape)
+            if self.delta is not None:
+                feasible_slots.add(slot)
+                base_index = int(np.argmax(scores))
+                if scores[base_index] > base_best:
+                    base_best = scores[base_index]
+                    base_action = (0, slot, rotation, int(x[base_index]), int(y[base_index]))
+                features.update(
+                    visible_max=visible_max,
+                    remaining=self.max_steps - self.steps,
+                    removals=self.removals,
+                )
+                scores = scores + evaluate_score(self.delta, features)
             i = int(np.argmax(scores))
             if scores[i] > best:
                 best = scores[i]
@@ -283,6 +313,8 @@ class RankedExpression(BaseHeuristic):
                         remaining=self.max_steps - self.steps,
                         removals=self.removals,
                     )
+                    if self.delta is not None:
+                        features.update(visible_max=visible_max, fit_count=len(feasible_slots))
                     if evaluate_score(self.gate, features) <= 0:
                         continue
                     score = float(evaluate_score(self.rank, features))
@@ -297,6 +329,16 @@ class RankedExpression(BaseHeuristic):
         if action is None:
             raise NoFeasiblePlacement
         self.steps += 1
+        if self.delta is not None:
+            # Compare with B on exactly the state used for this decision.
+            if action != base_action and self.first_deviation is None:
+                self.first_deviation = self.steps
+            if action[0] == 0 and action != base_action and self.first_place_change is None:
+                self.first_place_change = self.steps
+            if action[0] == 1 and base_action is not None:
+                self.proactive_removals += 1
+                if self.first_proactive_removal is None:
+                    self.first_proactive_removal = self.steps
         if self.allow_removal and action[0] == 1:
             self.removals += 1
             self.rehandled.add(int(obs["pallet_ids"][action[1]]))

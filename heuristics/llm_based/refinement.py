@@ -516,6 +516,10 @@ def residual_feedback(baseline, parent, leaders):
     }
     if parent:
         data["columns"] += ["parent_minus_B_pp", "removals", "term"]
+        if "delta" in parent["residual"]:
+            data["columns"] += [
+                "first_deviation", "first_place_change", "first_proactive_removal", "proactive_removals"
+            ]
         data["episodes"] = parent["paired"]
         data["parent"] = parent["residual"]
         data["other_elites"] = [
@@ -529,11 +533,18 @@ def study_candidate(
 ):
     from pathlib import Path
     from heuristics.llm_based.llm_based_function import residual_prompt, study_prompt
-    from heuristics.llm_based.validation import parse_residual, parse_score
+    from heuristics.llm_based.validation import parse_joint, parse_residual, parse_score
 
     direction = DIRECTIONS[(generation + index) % len(DIRECTIONS)]
     fixed = cfg.get("fixed_placement")
-    if baseline is not None:
+    joint = cfg.get("study") == "joint_adaptation"
+    if joint:
+        from heuristics.llm_based.llm_based_function import JOINT_DIRECTIONS, joint_prompt
+
+        direction = JOINT_DIRECTIONS[(generation + index) % len(JOINT_DIRECTIONS)]
+        feedback = residual_feedback(baseline, parent, leaders)
+        prompt = joint_prompt(direction, feedback, fixed["expression"], cfg["max_steps"])
+    elif baseline is not None:
         feedback = residual_feedback(baseline, parent, leaders)
         prompt = residual_prompt(direction, feedback, fixed["expression"], cfg["max_steps"])
     else:
@@ -558,7 +569,16 @@ def study_candidate(
         )
         if used + len(brief.encode()) + limit + 1000 > cfg["max_tokens_per_arm"]:
             raise ValueError("Arm token budget reached")
-        answer = official_response(key, cfg["model"], brief, schema=schema, max_output=limit)
+        for attempt in range(3):
+            try:
+                answer = official_response(key, cfg["model"], brief, schema=schema, max_output=limit)
+                break
+            except (URLError, TimeoutError, ConnectionError) as exc:
+                if not joint or attempt == 2:
+                    raise
+                if isinstance(exc, HTTPError) and exc.code not in {429, 500, 502, 503, 504}:
+                    raise
+                time.sleep(5 * (attempt + 1))
         save_record(path, {**answer, "prompt": brief})
         return answer["candidate"]
 
@@ -610,6 +630,8 @@ pallet_obs_density, pallet_obs_softness (XYZ), surface_height_m (XY), strain and
 arrays use matching start and size vectors; at most 160 elements. Other fields take [].
 Step k shows committed state after action k and separate solver response, even on failure."""
             )
+            if joint:
+                brief += "\nFor material details use box lookups. Keep requests focused."
             queries = request(f"query-{turn}", brief, schema, 2000)["queries"]
             if not queries:
                 break
@@ -617,6 +639,16 @@ Step k shows committed state after action k and separate solver response, even o
             for q in queries:
                 try:
                     value = query_replay(catalog, q)
+                    if joint and q["field"] == "materials":
+                        # Repeated material records can consume the entire feedback budget.
+                        groups = {}
+                        for bid, material in value.items():
+                            signature = json.dumps(material, sort_keys=True)
+                            groups.setdefault(signature, []).append(bid)
+                        value = [
+                            {"box_ids": ids, "material": json.loads(signature)}
+                            for signature, ids in groups.items()
+                        ]
                 except (ValueError, KeyError, TypeError) as exc:
                     value = {"error": str(exc)}
                 results.append({"query": q, "result": value})
@@ -624,16 +656,30 @@ Step k shows committed state after action k and separate solver response, even o
                 results, sort_keys=True, separators=(",", ":")
             )
     if baseline is not None:
-        fields = {name: {"type": "string"} for name in ("hypothesis", "gate", "rank")}
+        names = ("delta", "gate", "rank") if joint else ("gate", "rank")
+        fields = {name: {"type": "string"} for name in ("hypothesis", *names)}
         schema = {
             "type": "object",
             "properties": fields,
             "required": list(fields),
             "additionalProperties": False,
         }
-        reply = request("formula", prompt, schema)
-        rules = {"gate": reply["gate"], "rank": reply["rank"]}
-        _, _, digest = parse_residual(fixed["sha256"], rules)
+        parser = parse_joint if joint else parse_residual
+        for attempt in range(3):
+            label = "formula" if attempt == 0 else f"formula-retry-{attempt}"
+            reply = request(label, prompt, schema)
+            rules = {name: reply[name] for name in names}
+            try:
+                digest = parser(fixed["sha256"], rules)[-1]
+                break
+            except (SyntaxError, ValueError, ArithmeticError, TypeError) as exc:
+                if not joint or attempt == 2:
+                    raise
+                # Preserve rejected replies and charge them against the same budget on resume.
+                prompt += (
+                    f"\nPrevious rules failed validation ({exc}). Correct all three expressions. "
+                    + json.dumps(rules, sort_keys=True)
+                )
         return {
             "policy": "astra_" + digest[:12],
             "sha256": digest,

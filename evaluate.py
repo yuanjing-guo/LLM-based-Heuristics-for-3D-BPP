@@ -147,8 +147,17 @@ def score_frozen(job):
         )
         if replay:
             replay.finish()
+        diagnostics = {}
+        if getattr(policy, "delta", None) is not None:
+            diagnostics = {
+                "first_deviation": policy.first_deviation,
+                "first_place_change": policy.first_place_change,
+                "first_proactive_removal": policy.first_proactive_removal,
+                "proactive_removals": policy.proactive_removals,
+            }
         return {
             **asdict(row),
+            **diagnostics,
             "scored": row.scored,
             "dataset": job["dataset"],
             "physics_mode": job["mode"],

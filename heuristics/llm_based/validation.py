@@ -16,10 +16,14 @@ FUNCTIONS = {"min": np.minimum, "max": np.maximum, "abs": np.abs}
 STUDY_FEATURES = FEATURES | {"remove", "strain", "rehandled"}
 
 
-def parse_score(text, study=False, *, residual=False):
+def parse_score(text, study=False, *, residual=False, joint=False):
     allowed = STUDY_FEATURES if study else FEATURES
     if residual:
         allowed = STUDY_FEATURES | {"has_place", "place_score", "remaining", "removals"}
+    if joint:
+        allowed = allowed | {"visible_max", "remaining", "removals"}
+        if residual:
+            allowed = allowed | {"fit_count"}
     if not isinstance(text, str) or not text or len(text) > 1800:
         raise ValueError("Invalid expression length")
     root = ast.parse(text.strip(), mode="eval").body
@@ -42,6 +46,16 @@ def parse_residual(placement_digest, rules):
     rank, rank_digest = parse_score(rules["rank"], residual=True)
     identity = f"residual-v1:{placement_digest}:{gate_digest}:{rank_digest}"
     return gate, rank, hashlib.sha256(identity.encode()).hexdigest()
+
+
+def parse_joint(placement_digest, rules):
+    if not isinstance(rules, dict) or set(rules) != {"delta", "gate", "rank"}:
+        raise ValueError("Expected delta, gate and rank expressions")
+    delta, delta_digest = parse_score(rules["delta"], study=True, joint=True)
+    gate, gate_digest = parse_score(rules["gate"], residual=True, joint=True)
+    rank, rank_digest = parse_score(rules["rank"], residual=True, joint=True)
+    identity = f"joint-v1:{placement_digest}:{delta_digest}:{gate_digest}:{rank_digest}"
+    return delta, gate, rank, hashlib.sha256(identity.encode()).hexdigest()
 
 
 def evaluate_score(node, values):

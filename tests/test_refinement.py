@@ -436,3 +436,79 @@ def test_residual_winner_keeps_rules_on_heldout(tmp_path, monkeypatch):
     assert not result["retained_baseline"]
     assert result["arms"]["D"]["mean_removals"] == 1
     assert result["arms"]["B"]["mean_removals"] == 0
+
+
+def test_joint_rules_change_first_placement_and_remove_proactively():
+    from heuristics.llm_based.validation import parse_joint
+
+    cfg = json.loads(Path("configs/refinement_joint.json").read_text())
+    base = cfg["fixed_placement"]
+    rules = {
+        "delta": "-100*center+visible_max",
+        "gate": "min(1-removals,fit_count)",
+        "rank": "-volume",
+    }
+    for field in rules:
+        _, _, _, digest = parse_joint(base["sha256"], dict(rules, **{field: "mass"}))
+        assert digest != parse_joint(base["sha256"], rules)[-1]
+    with pytest.raises(ValueError):
+        parse_joint(base["sha256"], dict(rules, delta="has_place"))
+    with pytest.raises(ValueError):
+        parse_joint(base["sha256"], dict(rules, gate="open(mass)"))
+
+    task = {"buffer_size": 2, "boxes": [{"type": 1, "count": 4}]}
+    with task_scope(task):
+        policy = RankedExpression(base["expression"], study=True, removal=True, residual=rules)
+    job = {
+        "policy": policy.name, "expression": base["expression"], "mode": "deformable",
+        "task": task, "dataset": "small", "seed": 7, "study": True,
+        "max_steps": 2, "removal": True, "residual": rules,
+    }
+    row = score_frozen(job)
+    assert row["scored"] and row["steps"] == 2
+    assert row["first_deviation"] == row["first_place_change"] == 1
+    assert row["first_proactive_removal"] == 2
+    assert row["removals"] == row["proactive_removals"] == 1
+    with pytest.raises(ValueError, match="digest mismatch"):
+        score_frozen(dict(job, residual=dict(rules, delta="volume")))
+
+
+def test_joint_generation_retry_feedback_and_resume(tmp_path, monkeypatch):
+    from optimize import factorial
+
+    cfg = json.loads(Path("configs/refinement_joint.json").read_text())
+    task = tmp_path / "small.json"
+    task.write_text(json.dumps({"buffer_size": 2, "boxes": [{"type": 1, "count": 4}]}))
+    cfg.update(
+        tasks=[str(task)], development=[7], test_count=2, initial=1, elite=1,
+        rounds=1, children=1, query_rounds=0, max_steps=2,
+    )
+    calls = []
+
+    def fixture(key, model, prompt, schema, **options):
+        assert model == "gpt-6-astra"
+        assert set(schema["required"]) == {"hypothesis", "delta", "gate", "rank"}
+        assert "Starting on action 1" in prompt
+        assert cfg["fixed_placement"]["expression"] in prompt
+        calls.append(prompt)
+        return {
+            "usage": {"total_tokens": 25},
+            "candidate": {
+                "hypothesis": "Change the first action and rearrange.",
+                "delta": "volume)" if len(calls) == 1 else "-100*center",
+                "gate": "has_place-removals", "rank": "-volume",
+            },
+        }
+
+    monkeypatch.setattr(ref, "official_response", fixture)
+    folder = tmp_path / "joint"
+    factorial(folder, cfg, 2, True, "fixture")
+    assert len(calls) == 3 and "failed validation" in calls[1]
+    assert "first_proactive_removal" in calls[2] and "first_place_change" in calls[2]
+    first = json.loads((folder / "D/generation-00.json").read_text())["leaders"][0]
+    assert first["paired"][0][-4:] == [1, 1, 2, 1]
+    assert first["gain_pp"] < 0
+    report = json.loads((folder / "completed.json").read_text())
+    assert report["retained_baseline"] and report["arms"]["D"]["mean_removals"] == 0
+    factorial(folder, cfg, 2, True, "")
+    assert len(calls) == 3

@@ -115,7 +115,8 @@ def factorial(folder, cfg, workers, final, key):
         raise ValueError("Study definition changed")
     save_record(path, manifest)
 
-    residual = cfg.get("study") == "residual_removal"
+    joint = cfg.get("study") == "joint_adaptation"
+    residual = joint or cfg.get("study") == "residual_removal"
 
     def trials(candidates, seeds, arm, development):
         removal, full = cfg["arms"][arm]
@@ -204,7 +205,13 @@ def factorial(folder, cfg, workers, final, key):
                             dataset, seed, util, _ = base
                             row = by_queue[dataset, seed]
                             delta = round(100 * (row["util"] - util), 6)
-                            paired.append([*base, delta, row["removals"], row["term"]])
+                            pair = [*base, delta, row["removals"], row["term"]]
+                            if joint:
+                                pair.extend([
+                                    row["first_deviation"], row["first_place_change"],
+                                    row["first_proactive_removal"], row["proactive_removals"],
+                                ])
+                            paired.append(pair)
                         candidate["paired"] = paired
                         candidate["gain_pp"] = 100 * (
                             candidate["mean_util"] - winners["B"]["mean_util"]
@@ -250,6 +257,13 @@ def factorial(folder, cfg, workers, final, key):
                 "mean_removals": mean(r["removals"] for r in matched),
                 "mean_actions": mean(r["steps"] for r in matched),
             }
+            if joint:
+                stats[arm]["proactive_episodes"] = sum(
+                    r.get("proactive_removals", 0) > 0 for r in matched
+                )
+                stats[arm]["placement_changed_episodes"] = sum(
+                    r.get("first_place_change") is not None for r in matched
+                )
         contrasts = (
             [("D-B", "D", "B")]
             if fixed
@@ -294,7 +308,7 @@ def main():
         if not key and not (args.output / "winner.json").exists():
             key = getpass.getpass("OpenAI API key (hidden): ")
         cfg = json.loads(args.config.read_text())
-        studies = {"feedback_removal_2x2", "fixed_b_removal", "residual_removal"}
+        studies = {"feedback_removal_2x2", "fixed_b_removal", "residual_removal", "joint_adaptation"}
         study = factorial if cfg.get("study") in studies else run
         study(args.output, cfg, args.workers, args.final, key)
 

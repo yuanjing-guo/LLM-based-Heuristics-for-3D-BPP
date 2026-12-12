@@ -126,7 +126,7 @@ def generate_heuristic(
     return _extract_code(content) if content else None
 
 
-def design_prompt(direction, feedback="", *, residual=False):
+def design_prompt(direction, feedback="", *, residual=False, joint=False):
     objective = "Design a deterministic online 3D packing algorithm by inventing a ranking expression."
     output = "Return a JSON object with hypothesis (one sentence) and score (one arithmetic expression)."
     visibility = "No rejection, removal or hidden queue access."
@@ -134,6 +134,10 @@ def design_prompt(direction, feedback="", *, residual=False):
         visibility = "Only the visible queue is available."
         objective = "Improve a frozen online 3D packing policy through selective removals."
         output = "Return hypothesis (one sentence), gate and rank (one arithmetic expression each)."
+    if joint:
+        objective = "Adapt an existing 3D packing heuristic jointly with proactive rearrangement."
+        visibility = "Only the visible queue is available."
+        output = "Return hypothesis (one sentence), delta, gate and rank (one arithmetic expression each)."
     return f"""{objective}
 The simulator enumerates every legal visible box, distinct rotation and placement. Highest
 score wins, ties use slot, rotation, x, y. {visibility}
@@ -218,4 +222,40 @@ removals (count so far), remove (1), rehandled (previously removed box),
 strain (maximum current/critical strain under the footprint).
 Box features describe the removable box. soft refers to its own material,
 gap is zero, relief measures its exposed surface. No hidden observations.
+"""
+
+
+JOINT_DIRECTIONS = (
+    "Redistribute loads early and selectively unload risky supports before failure.",
+    "Reduce fragmentation. Reopen connected flat space by lifting a small obstructing box.",
+    "Anticipate visible demand. Reserve space for large pieces when few visible slots fit.",
+    "Try a short local rearrangement in mid-pack, then change how removed boxes are replaced.",
+    "Explore a distinct placement and removal mechanism. Explain the predicted net gain.",
+)
+
+
+def joint_prompt(direction, feedback, placement, max_steps):
+    return design_prompt(direction, feedback, joint=True) + f"""
+Use B's emphasis on volume, support, low loads and accessible space as a starting point.
+B's reference score is:
+{placement}
+Starting on action 1, every legal placement scores B + delta. Include the correction
+weight in delta itself. Change relative scores across choices, including early in packing.
+For each removable box, gate > 0 admits it even when a legal placement exists.
+Remove the admitted box of highest rank (first index breaks ties). If none pass,
+execute the best corrected placement or STOP if none exists. No minimum step or fill.
+Explore a plausible mid-pack intervention. A previous removal-only search had zero
+proactive removals in 75 trials. Avoid relying exclusively on exhausted placements
+or near-failure strain. Rehandling has no reward and costs steps; cooldown is five ticks.
+Optimize final retained volume. Never force a removal just to increase its frequency.
+All expressions must reference a feature. Each has at most 1800 characters.
+All rules see remaining (including this action, budget {max_steps}), removals (count),
+visible_max (largest visible volume / 512 cm^3), remove (0 PLACE, 1 REMOVE),
+rehandled (previously removed), strain (maximum current/critical strain under footprint).
+Only gate and rank see has_place (0 or 1), fit_count (visible slots with a legal placement),
+place_score (best corrected score, or 0 if absent). For them box features describe the
+removal target, gap is zero, relief measures its exposed surface and soft is its own flag.
+B_util is a fraction. parent_minus_B_pp is the change in percentage points.
+Step numbers start at 1. Null means never. A proactive removal had a legal PLACE.
+B/ keys identify baseline replays. Other keys identify parent replays.
 """
