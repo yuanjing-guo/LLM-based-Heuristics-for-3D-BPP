@@ -79,6 +79,7 @@ def jobs_for(cfg, candidates, seeds, modes):
                         "seed": seed,
                         "policy": candidate["policy"],
                         "expression": candidate.get("expression"),
+                        "residual": candidate.get("residual"),
                     }
 
 
@@ -508,18 +509,40 @@ def query_replay(catalog, request):
         return arr[tuple(slice(x, x + n) for x, n in zip(start, size))].tolist()
 
 
-def study_candidate(folder, cfg, key, generation, index, parent, leaders, removal, full):
+def residual_feedback(baseline, parent, leaders):
+    data = {
+        "columns": ["dataset", "seed", "B_util", "B_term"],
+        "episodes": baseline,
+    }
+    if parent:
+        data["columns"] += ["parent_minus_B_pp", "removals", "term"]
+        data["episodes"] = parent["paired"]
+        data["parent"] = parent["residual"]
+        data["other_elites"] = [
+            [c["mean_util"], c["residual"]] for c in leaders if c["policy"] != parent["policy"]
+        ]
+    return json.dumps(data, separators=(",", ":"), sort_keys=True)
+
+
+def study_candidate(
+    folder, cfg, key, generation, index, parent, leaders, removal, full, baseline=None
+):
     from pathlib import Path
-    from heuristics.llm_based.llm_based_function import study_prompt
-    from heuristics.llm_based.validation import parse_score
+    from heuristics.llm_based.llm_based_function import residual_prompt, study_prompt
+    from heuristics.llm_based.validation import parse_residual, parse_score
 
-    feedback = feedback_for(parent, leaders) if parent else ""
-    prompt = study_prompt(DIRECTIONS[(generation + index) % len(DIRECTIONS)], feedback, removal)
+    direction = DIRECTIONS[(generation + index) % len(DIRECTIONS)]
     fixed = cfg.get("fixed_placement")
-    if fixed:
-        from heuristics.llm_based.llm_based_function import fixed_removal_prompt
+    if baseline is not None:
+        feedback = residual_feedback(baseline, parent, leaders)
+        prompt = residual_prompt(direction, feedback, fixed["expression"], cfg["max_steps"])
+    else:
+        feedback = feedback_for(parent, leaders) if parent else ""
+        prompt = study_prompt(direction, feedback, removal)
+        if fixed:
+            from heuristics.llm_based.llm_based_function import fixed_removal_prompt
 
-        prompt += fixed_removal_prompt(fixed["expression"])
+            prompt += fixed_removal_prompt(fixed["expression"])
     slot = folder / "requests" / f"g{generation}-p{index}"
 
     def request(label, brief, schema=None, limit=3500):
@@ -545,6 +568,8 @@ def study_candidate(folder, cfg, key, generation, index, parent, leaders, remova
             for seed in cfg["development"]:
                 episode = f"{Path(task).stem}/{seed}"
                 catalog[episode] = folder / "replay" / parent["policy"] / episode
+                if baseline is not None:
+                    catalog["B/" + episode] = folder.parent / "B" / "replay" / fixed["policy"] / episode
         prompt += "\nAvailable parent development episodes (step 0 is reset): " + json.dumps(
             {k: len(json.loads((p / "steps.json").read_text())) - 1 for k, p in catalog.items()}
         )
@@ -598,6 +623,27 @@ Step k shows committed state after action k and separate solver response, even o
             prompt += "\nDevelopment snapshot responses: " + json.dumps(
                 results, sort_keys=True, separators=(",", ":")
             )
+    if baseline is not None:
+        fields = {name: {"type": "string"} for name in ("hypothesis", "gate", "rank")}
+        schema = {
+            "type": "object",
+            "properties": fields,
+            "required": list(fields),
+            "additionalProperties": False,
+        }
+        reply = request("formula", prompt, schema)
+        rules = {"gate": reply["gate"], "rank": reply["rank"]}
+        _, _, digest = parse_residual(fixed["sha256"], rules)
+        return {
+            "policy": "astra_" + digest[:12],
+            "sha256": digest,
+            "expression": fixed["expression"],
+            "placement_sha256": fixed["sha256"],
+            "residual": rules,
+            "hypothesis": reply["hypothesis"],
+            "generation": generation,
+            "parent": parent["policy"] if parent else fixed["policy"],
+        }
     reply = request("formula", prompt)
     expression = reply["score"]
     if fixed:

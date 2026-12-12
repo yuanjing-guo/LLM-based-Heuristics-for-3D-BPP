@@ -60,6 +60,7 @@ TERMS = {
     "height_oob",
     "no_placement",
     "policy_exhausted",
+    "policy_stop",
     "cutoff",
     "truncated",
 }

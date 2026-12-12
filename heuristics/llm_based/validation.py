@@ -16,8 +16,10 @@ FUNCTIONS = {"min": np.minimum, "max": np.maximum, "abs": np.abs}
 STUDY_FEATURES = FEATURES | {"remove", "strain", "rehandled"}
 
 
-def parse_score(text, study=False):
+def parse_score(text, study=False, *, residual=False):
     allowed = STUDY_FEATURES if study else FEATURES
+    if residual:
+        allowed = STUDY_FEATURES | {"has_place", "place_score", "remaining", "removals"}
     if not isinstance(text, str) or not text or len(text) > 1800:
         raise ValueError("Invalid expression length")
     root = ast.parse(text.strip(), mode="eval").body
@@ -31,6 +33,15 @@ def parse_score(text, study=False):
         raise ValueError("Score must use a feature")
     evaluate_score(root, dict.fromkeys(allowed, 0.5))
     return root, hashlib.sha256(ast.dump(root).encode()).hexdigest()
+
+
+def parse_residual(placement_digest, rules):
+    if not isinstance(rules, dict) or set(rules) != {"gate", "rank"}:
+        raise ValueError("Expected gate and rank expressions")
+    gate, gate_digest = parse_score(rules["gate"], residual=True)
+    rank, rank_digest = parse_score(rules["rank"], residual=True)
+    identity = f"residual-v1:{placement_digest}:{gate_digest}:{rank_digest}"
+    return gate, rank, hashlib.sha256(identity.encode()).hexdigest()
 
 
 def evaluate_score(node, values):

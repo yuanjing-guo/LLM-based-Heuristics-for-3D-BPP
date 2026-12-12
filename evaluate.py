@@ -124,6 +124,8 @@ def score_frozen(job):
                 job["expression"],
                 study=job.get("study", False),
                 removal=job.get("removal", False),
+                residual=job.get("residual"),
+                max_steps=job.get("max_steps", 200),
             )
             if job["expression"]
             else resolve_policy(job["policy"], build_registry(include_archives=False))()

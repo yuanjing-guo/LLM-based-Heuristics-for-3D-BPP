@@ -136,7 +136,7 @@ class MixedLLMHeuristic(LLMBasedHeuristic):
 class RankedExpression(BaseHeuristic):
     """Select a legal action using a frozen, validated model-generated expression."""
 
-    def __init__(self, expression, *, study=False, removal=False):
+    def __init__(self, expression, *, study=False, removal=False, residual=None, max_steps=200):
         super().__init__()
         from heuristics.llm_based.validation import parse_score
 
@@ -144,11 +144,21 @@ class RankedExpression(BaseHeuristic):
         self.study_features = study
         self.mixed = study
         self.allow_removal = removal
-        self.rehandled = set()
+        self.gate = None
+        if residual is not None:
+            from heuristics.llm_based.validation import parse_residual
+
+            if not study or not removal:
+                raise ValueError("Residual policies require mixed actions")
+            self.gate, self.rank, self.policy_sha256 = parse_residual(self.policy_sha256, residual)
+        self.max_steps = max_steps
+        self.reset()
         self.name = "astra_" + self.policy_sha256[:12]
 
     def reset(self):
-        self.rehandled.clear()
+        self.rehandled = set()
+        self.steps = 0
+        self.removals = 0
 
     def __call__(self, obs):
         from numpy.lib.stride_tricks import sliding_window_view
@@ -223,7 +233,13 @@ class RankedExpression(BaseHeuristic):
         if self.study_features and action is not None:
             action = (0, *action)
         if self.allow_removal:
-            for index in np.flatnonzero(obs["removable_mask"]):
+            action_available = action is not None
+            place_score = best if action_available else 0.0
+            if self.gate is not None:
+                # A positive gate admits a removal. Rank admitted boxes independently of B.
+                best = -np.inf
+            removable = np.flatnonzero(obs["removable_mask"])
+            for index in removable:
                 bid = int(obs["pallet_ids"][index])
                 x, y, z, dx, dy, dz = map(int, obs["pallet_footprints"][index])
                 region = np.s_[x : x + dx, y : y + dy]
@@ -260,11 +276,28 @@ class RankedExpression(BaseHeuristic):
                     center=abs((x + dx / 2) / self.X - 0.5) + abs((y + dy / 2) / self.Y - 0.5),
                     fill=fill,
                 )
-                score = float(evaluate_score(self.tree, features))
+                if self.gate is not None:
+                    features.update(
+                        has_place=float(action_available),
+                        place_score=place_score,
+                        remaining=self.max_steps - self.steps,
+                        removals=self.removals,
+                    )
+                    if evaluate_score(self.gate, features) <= 0:
+                        continue
+                    score = float(evaluate_score(self.rank, features))
+                else:
+                    score = float(evaluate_score(self.tree, features))
                 if score > best:
                     best, action = score, (1, int(index), 0, 0, 0)
+            if self.gate is not None and action is None and removable.size:
+                from core.context import PolicyStop
+
+                raise PolicyStop
         if action is None:
             raise NoFeasiblePlacement
+        self.steps += 1
         if self.allow_removal and action[0] == 1:
+            self.removals += 1
             self.rehandled.add(int(obs["pallet_ids"][action[1]]))
         return action

@@ -115,18 +115,21 @@ def factorial(folder, cfg, workers, final, key):
         raise ValueError("Study definition changed")
     save_record(path, manifest)
 
+    residual = cfg.get("study") == "residual_removal"
+
     def trials(candidates, seeds, arm, development):
         removal, full = cfg["arms"][arm]
         for j in jobs_for(cfg, candidates, seeds, ["deformable"]):
-            j.update(study=True, removal=removal, max_steps=cfg["max_steps"])
-            if development and full:
+            enabled = j["residual"] is not None if residual else removal
+            j.update(study=True, removal=enabled, max_steps=cfg["max_steps"])
+            if development and (full or residual):
                 j["replay"] = str(
                     folder / arm / "replay" / j["policy"] / j["dataset"] / str(j["seed"])
                 )
             yield j
 
     fixed = cfg.get("fixed_placement")
-    if cfg.get("study") == "fixed_b_removal":
+    if residual or cfg.get("study") == "fixed_b_removal":
         from heuristics.llm_based.validation import parse_score
 
         if not fixed or cfg["arms"] != {"B": [False, False], "D": [True, True]}:
@@ -135,13 +138,24 @@ def factorial(folder, cfg, workers, final, key):
         if digest != fixed["sha256"] or fixed["policy"] != "astra_" + digest[:12]:
             raise ValueError("Frozen placement digest mismatch")
 
+    baseline = None
     winners = {}
     with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")) as pool:
-        for arm, (removal, full) in cfg["arms"].items():
+        arms = ("B", "D") if residual else cfg["arms"]
+        for arm in arms:
+            removal, full = cfg["arms"][arm]
             sub = folder / arm
             if fixed and not removal:
                 winners[arm] = fixed
-                save_record(sub / "winner.json", fixed)
+                if residual:
+                    rows = evaluate_grid(
+                        sub / "development", pool, trials([fixed], cfg["development"], arm, True)
+                    )
+                    winners[arm] = summarize(fixed, rows, cfg)
+                    baseline = [
+                        [r["dataset"], r["seed"], r["util"], r["term"]] for r in rows
+                    ]
+                save_record(sub / "winner.json", winners[arm])
                 continue
             history, leaders = [], []
             for g in range(cfg["rounds"] + 1):
@@ -156,6 +170,7 @@ def factorial(folder, cfg, workers, final, key):
                         leaders,
                         removal,
                         full,
+                        baseline=baseline,
                     )
                     for i in range(cfg["children"] if g else cfg["initial"])
                 ]
@@ -181,7 +196,20 @@ def factorial(folder, cfg, workers, final, key):
                                     util=0.0,
                                     peak_strain=r["peak_strain"] or 0.0,
                                 )
-                    history.append(summarize(c, subset, cfg))
+                    candidate = summarize(c, subset, cfg)
+                    if residual:
+                        by_queue = {(r["dataset"], r["seed"]): r for r in subset}
+                        paired = []
+                        for base in baseline:
+                            dataset, seed, util, _ = base
+                            row = by_queue[dataset, seed]
+                            delta = round(100 * (row["util"] - util), 6)
+                            paired.append([*base, delta, row["removals"], row["term"]])
+                        candidate["paired"] = paired
+                        candidate["gain_pp"] = 100 * (
+                            candidate["mean_util"] - winners["B"]["mean_util"]
+                        )
+                    history.append(candidate)
                 leaders = sorted(
                     {c["policy"]: c for c in history}.values(),
                     key=lambda c: (-c["mean_util"], c["sha256"]),
@@ -191,8 +219,12 @@ def factorial(folder, cfg, workers, final, key):
                     {"history": history, "leaders": leaders},
                 )
                 print(f"{arm} generation {g}: {leaders[0]['mean_util']:.4f}", flush=True)
-            winners[arm] = leaders[0]
-            save_record(sub / "winner.json", leaders[0])
+            # Keep exploring removal rules even when B beats every early generation.
+            winner = leaders[0]
+            if residual and winner["mean_util"] <= winners["B"]["mean_util"]:
+                winner = winners["B"]
+            winners[arm] = winner
+            save_record(sub / "winner.json", winner)
         save_record(folder / "winner.json", winners)
         if not final:
             return
@@ -230,6 +262,7 @@ def factorial(folder, cfg, workers, final, key):
             folder / "completed.json",
             {
                 "complete_seeds": good,
+                **({"retained_baseline": "residual" not in winners["D"]} if residual else {}),
                 "arms": stats,
                 "effects": {
                     k: {
@@ -261,9 +294,8 @@ def main():
         if not key and not (args.output / "winner.json").exists():
             key = getpass.getpass("OpenAI API key (hidden): ")
         cfg = json.loads(args.config.read_text())
-        study = (
-            factorial if cfg.get("study") in {"feedback_removal_2x2", "fixed_b_removal"} else run
-        )
+        studies = {"feedback_removal_2x2", "fixed_b_removal", "residual_removal"}
+        study = factorial if cfg.get("study") in studies else run
         study(args.output, cfg, args.workers, args.final, key)
 
 

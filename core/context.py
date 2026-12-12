@@ -54,6 +54,10 @@ def protocol_settings(mode):
     )
 
 
+class PolicyStop(Exception):
+    """The policy declined all available removals after exhausting placements."""
+
+
 TERMINATION_REASONS = {
     0: "continue",
     2: "unstable",

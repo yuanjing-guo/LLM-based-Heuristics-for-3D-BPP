@@ -126,10 +126,17 @@ def generate_heuristic(
     return _extract_code(content) if content else None
 
 
-def design_prompt(direction, feedback=""):
-    return f"""Design a deterministic online 3D packing algorithm by inventing a ranking expression.
+def design_prompt(direction, feedback="", *, residual=False):
+    objective = "Design a deterministic online 3D packing algorithm by inventing a ranking expression."
+    output = "Return a JSON object with hypothesis (one sentence) and score (one arithmetic expression)."
+    visibility = "No rejection, removal or hidden queue access."
+    if residual:
+        visibility = "Only the visible queue is available."
+        objective = "Improve a frozen online 3D packing policy through selective removals."
+        output = "Return hypothesis (one sentence), gate and rank (one arithmetic expression each)."
+    return f"""{objective}
 The simulator enumerates every legal visible box, distinct rotation and placement. Highest
-score wins, ties use slot, rotation, x, y. No rejection, removal or hidden queue access.
+score wins, ties use slot, rotation, x, y. {visibility}
 Maximize mean retained voxel utilization across three equally weighted tasks with five
 visible boxes on a 25 x 25 x 20 cm pallet. A failed placement ends the episode immediately
 and earns no additional volume. Do not optimize the number of placements alone.
@@ -139,7 +146,7 @@ have modulus 60 or 180 kPa. Any retained box reaching 12% vertical column shorte
 overhangs. Loads accumulate through stacks. Shape changes alter future landing surfaces.
 Consider pressure, eccentric loading, accessibility, wall contact and fragmentation.
 Your search direction: {direction}
-Return a JSON object with hypothesis (one sentence) and score (one arithmetic expression).
+{output}
 Use only numeric constants, parentheses, + - * and functions abs(a), min(a,b), max(a,b).
 No division, powers, Boolean operators, assignments or code. At most 120 arithmetic nodes.
 Feature names and units (dimensionless except mass and relief):
@@ -189,4 +196,26 @@ on P's numerical scale. Removal consumes an action and temporarily loses
 committed volume. With no legal placement the highest-scoring legal removal
 is executed even if negative; a negative score cannot stop the episode.
 Aim for removals that enable useful repacking or reduce loading risk.
+"""
+
+
+def residual_prompt(direction, feedback, placement, max_steps):
+    return design_prompt(direction, feedback, residual=True) + f"""
+B always chooses the best placement using this immutable formula:
+{placement}
+Each rule must reference at least one feature. For each removable box, gate > 0 admits it.
+If any pass, remove the highest rank among them, even if its rank is negative.
+Ties use the first index. Rank never competes with B. Otherwise execute B's
+placement, or STOP and keep the committed volume when no placement exists.
+A gate that never opens reproduces B. Favor net gains over B on paired episodes.
+Avoid unnecessary rehandling. Removal reduces committed volume until repacked.
+B/ replay keys refer to the baseline. Unprefixed keys refer to the parent.
+B_util is a fraction. parent_minus_B_pp is the paired difference in percentage points.
+Both actions cost one of {max_steps} steps. Cooldown is five ticks.
+Additional features for both rules: has_place (1 if B found a legal placement),
+place_score (B's best score or 0 if absent), remaining (actions including this one),
+removals (count so far), remove (1), rehandled (previously removed box),
+strain (maximum current/critical strain under the footprint).
+Box features describe the removable box. soft refers to its own material,
+gap is zero, relief measures its exposed surface. No hidden observations.
 """

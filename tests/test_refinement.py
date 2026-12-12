@@ -305,3 +305,134 @@ def test_fixed_placement_generation_and_paired_evaluation(tmp_path, monkeypatch)
     assert set(json.loads((folder / "completed.json").read_text())["effects"]) == {"D-B"}
     factorial(folder, cfg, 2, True, "")
     assert len(calls) == 1
+
+
+def test_residual_gate_rank_and_stop(monkeypatch):
+    from core.context import PolicyStop
+    from core.runner import make_env, run_episode_once
+    from heuristics.llm_based.validation import parse_residual
+
+    cfg = json.loads(Path("configs/refinement_residual.json").read_text())
+    placement = cfg["fixed_placement"]["expression"]
+    rules = {"gate": "remaining-1", "rank": "-volume"}
+    with pytest.raises(ValueError):
+        parse_residual("digest", dict(rules, gate="unknown_feature"))
+    with pytest.raises(ValueError):
+        parse_residual("digest", dict(rules, rank="open(mass)"))
+    with task_scope({"buffer_size": 2, "boxes": [{"type": 1, "count": 4}]}):
+        base = RankedExpression(placement, study=True)
+        policy = RankedExpression(placement, study=True, removal=True, residual=rules)
+        closed = RankedExpression(
+            placement, study=True, removal=True, residual=dict(rules, gate="-fill")
+        )
+        assert len({base.name, policy.name, closed.name}) == 3
+        env = make_env(policy, "deformable", True)
+        try:
+            obs, _ = env.reset(seed=7)
+            for _ in range(2):
+                obs["voxel_owner"] = getattr(
+                    env.env, "voxel_owner", np.full_like(obs["pallet_obs_density"], -1, dtype=int)
+                )
+                obs["strain_ratio"] = {}
+                action = base(obs)
+                assert closed(obs) == action
+                obs, *_ = env.step(action)
+            obs["voxel_owner"] = env.env.voxel_owner
+            obs["strain_ratio"] = {}
+            assert policy(obs) == (1, 0, 0, 0, 0)
+            policy.reset()
+            assert policy.removals == policy.steps == 0
+            monkeypatch.setattr(closed, "candidates", lambda obs: iter(()))
+            with pytest.raises(PolicyStop):
+                closed(obs)
+            # Force placement exhaustion after one real committed FEM action.
+            monkeypatch.setattr(
+                closed,
+                "candidates",
+                lambda state: base.candidates(state) if not closed.steps else iter(()),
+            )
+            row = run_episode_once(closed, 5, 7, environment=env, physics_mode="deformable")
+            assert row.scored and row.term == "policy_stop"
+            assert row.steps == row.n_boxes == 1 and row.util > 0 and row.removals == 0
+        finally:
+            env.close()
+
+
+def test_residual_paired_feedback_selection_and_resume(tmp_path, monkeypatch):
+    from optimize import factorial
+
+    cfg = json.loads(Path("configs/refinement_residual.json").read_text())
+    task = tmp_path / "small.json"
+    task.write_text(json.dumps({"buffer_size": 2, "boxes": [{"type": 1, "count": 3}]}))
+    cfg.update(
+        tasks=[str(task)], development=[7], test_count=2, initial=1, elite=1,
+        rounds=1, children=1, query_rounds=1, max_steps=4,
+    )
+    cfg["arms"] = dict(reversed(list(cfg["arms"].items())))
+    calls = []
+
+    def fixture(key, model, prompt, schema, **kwargs):
+        assert model == "gpt-6-astra" and cfg["fixed_placement"]["expression"] in prompt
+        assert "B_util" in prompt and "compare action types" not in prompt
+        calls.append(prompt)
+        if "queries" in schema["properties"]:
+            candidate = {"queries": [
+                {"episode": "B/small/7", "field": "steps", "step": 0, "start": [], "size": []}
+            ]}
+        else:
+            assert set(schema["required"]) == {"gate", "rank", "hypothesis"}
+            candidate = {
+                "hypothesis": "Remove once." if len(calls) == 1 else "Stay with B.",
+                "gate": "1-removals" if len(calls) == 1 else "-fill",
+                "rank": "-volume",
+            }
+        return {"usage": {"total_tokens": 25}, "candidate": candidate}
+
+    monkeypatch.setattr(ref, "official_response", fixture)
+    folder = tmp_path / "study"
+    factorial(folder, cfg, 2, True, "fixture")
+    assert len(calls) == 3 and "parent_minus_B_pp" in calls[-1]
+    assert "Development snapshot responses" in calls[-1] and '"error"' not in calls[-1]
+    generation = json.loads((folder / "D/generation-01.json").read_text())
+    first, second = generation["history"]
+    assert first["paired"][0][5] == 1 and first["gain_pp"] < 0
+    assert second["gain_pp"] == 0
+    result = json.loads((folder / "completed.json").read_text())
+    assert result["retained_baseline"] and result["effects"]["D-B"]["difference_pp"] == 0
+    assert result["arms"]["D"]["mean_removals"] == 0
+    factorial(folder, cfg, 2, True, "")
+    assert len(calls) == 3
+
+
+def test_residual_winner_keeps_rules_on_heldout(tmp_path, monkeypatch):
+    import optimize
+
+    cfg = json.loads(Path("configs/refinement_residual.json").read_text())
+    task = tmp_path / "small.json"
+    task.write_text(json.dumps({"buffer_size": 2, "boxes": [{"type": 1, "count": 3}]}))
+    cfg.update(
+        tasks=[str(task)], development=[7], test_count=2, initial=1, elite=1,
+        rounds=0, max_steps=4,
+    )
+
+    def fixture(*args, **kwargs):
+        return {
+            "usage": {"total_tokens": 25},
+            "candidate": {"gate": "1-removals", "rank": "-volume", "hypothesis": "Remove once."},
+        }
+
+    def grid(folder, pool, jobs):
+        rows = ref.evaluate_grid(folder, pool, jobs)
+        # Force a development win to exercise the other selection branch.
+        if folder.name == "development" and folder.parent.name == "B":
+            rows[0]["util"] = 0.0
+        return rows
+
+    monkeypatch.setattr(ref, "official_response", fixture)
+    monkeypatch.setattr(optimize, "evaluate_grid", grid)
+    folder = tmp_path / "study"
+    optimize.factorial(folder, cfg, 2, True, "fixture")
+    result = json.loads((folder / "completed.json").read_text())
+    assert not result["retained_baseline"]
+    assert result["arms"]["D"]["mean_removals"] == 1
+    assert result["arms"]["B"]["mean_removals"] == 0

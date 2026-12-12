@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core.context import TERMINATION_REASONS, collect_run_context
+from core.context import TERMINATION_REASONS, PolicyStop, collect_run_context
 from env import BoxPlanningEnvWrapper, compute_utilization_volume
 from envs.mixed_env import MixedBoxPlanningEnvWrapper
 from heuristics.base import BaseHeuristic
@@ -42,6 +42,7 @@ class EpisodeResult:
                 "compression_failure",
                 "unstable",
                 "policy_exhausted",
+                "policy_stop",
                 "cutoff",
                 "truncated",
                 "no_placement",
@@ -125,6 +126,10 @@ def run_episode_once(
                         for bid, value in env.env.flex.strains.items()
                     }
                 action = heuristic(obs)
+            except PolicyStop:
+                term = "policy_stop"
+                step -= 1
+                break
             except NoFeasiblePlacement:
                 # Distinguish an exhausted search rule from a physically full action space.
                 term = "no_placement"
